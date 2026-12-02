@@ -134,6 +134,9 @@ def _template_client(*remote: dict[str, Any]) -> MagicMock:
             {"entity_id": data["id"], "config_entry_id": data["entry_id"]} for data in remote
         ]
     )
+    client.get_config_entries = AsyncMock(
+        return_value=[{"entry_id": data["entry_id"], "title": data["name"]} for data in remote]
+    )
     client.update_template_helper = AsyncMock()
     client.update_config_entry_title = AsyncMock()
     client.update_entity_registry = AsyncMock(return_value={})

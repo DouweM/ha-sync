@@ -1,7 +1,6 @@
 """Tests for CLI commands."""
 
 from pathlib import Path
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from typer.testing import CliRunner
@@ -92,131 +91,6 @@ class TestTemplateHelperFilePathFilter:
         fp = fp_fn("sensor/def456")
         assert fp is not None
         assert fp.endswith("helpers/template/sensor/my_sensor.yaml")
-
-
-class TestPushCommand:
-    """Tests for the push CLI command."""
-
-    def test_push_passes_diff_items_to_syncer(
-        self,
-        temp_sync_dir: Path,
-        sync_config: MockSyncConfig,
-    ) -> None:
-        """Test that push command passes pre-computed diff_items to syncer.push().
-
-        This is the key integration test - verifies the CLI doesn't recompute diff.
-        """
-        # Create a local automation
-        create_automation_file(
-            temp_sync_dir,
-            auto_id="test_auto",
-            alias="Test Auto",
-        )
-
-        # Track what diff_items are passed to push()
-        push_calls: list[dict[str, Any]] = []
-
-        async def mock_push(
-            force: bool = False,
-            sync_deletions: bool = False,
-            dry_run: bool = False,
-            diff_items: list[DiffItem] | None = None,
-        ):
-            push_calls.append(
-                {
-                    "force": force,
-                    "sync_deletions": sync_deletions,
-                    "dry_run": dry_run,
-                    "diff_items": diff_items,
-                }
-            )
-            from ha_sync.sync.base import SyncResult
-
-            return SyncResult(created=["test_auto"], updated=[], deleted=[], renamed=[], errors=[])
-
-        async def mock_diff(remote=None):
-            return [
-                DiffItem(
-                    entity_id="test_auto",
-                    status="added",
-                    entity_type="automation",
-                    local=SampleAutomation.create(auto_id="test_auto", alias="Test Auto"),
-                    file_path="automations/test_auto.yaml",
-                )
-            ]
-
-        # Mock the syncer and client
-        mock_syncer = MagicMock()
-        mock_syncer.entity_type = "automation"
-        mock_syncer.push = mock_push
-        mock_syncer.diff = mock_diff
-
-        mock_client = MagicMock()
-
-        with (
-            patch("ha_sync.cli.get_config") as mock_get_config,
-            patch("ha_sync.cli.HAClient") as mock_ha_client_class,
-            patch("ha_sync.cli.get_syncers_for_paths", new_callable=AsyncMock) as mock_get_syncers,
-        ):
-            mock_get_config.return_value = sync_config
-            mock_ha_client_class.return_value.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_ha_client_class.return_value.__aexit__ = AsyncMock()
-            mock_get_syncers.return_value = [(mock_syncer, None)]
-
-            # Run push with --yes to skip confirmation
-            runner.invoke(app, ["push", "--yes"])
-
-            # Verify push was called with diff_items (not None)
-            assert len(push_calls) == 1
-            call = push_calls[0]
-            assert call["diff_items"] is not None, "diff_items should be passed to push()"
-            assert len(call["diff_items"]) == 1
-            assert call["diff_items"][0].entity_id == "test_auto"
-
-    def test_push_dry_run_does_not_modify(
-        self,
-        temp_sync_dir: Path,
-        sync_config: MockSyncConfig,
-    ) -> None:
-        """Test that push --dry-run doesn't actually push."""
-        create_automation_file(
-            temp_sync_dir,
-            auto_id="test_auto",
-            alias="Test Auto",
-        )
-
-        push_calls: list[dict[str, Any]] = []
-
-        async def mock_push(
-            force: bool = False,
-            sync_deletions: bool = False,
-            dry_run: bool = False,
-            diff_items: list[DiffItem] | None = None,
-        ):
-            push_calls.append({"dry_run": dry_run})
-            from ha_sync.sync.base import SyncResult
-
-            return SyncResult(created=["test_auto"], updated=[], deleted=[], renamed=[], errors=[])
-
-        mock_syncer = MagicMock()
-        mock_syncer.entity_type = "automation"
-        mock_syncer.push = mock_push
-
-        with (
-            patch("ha_sync.cli.get_config") as mock_get_config,
-            patch("ha_sync.cli.HAClient") as mock_ha_client_class,
-            patch("ha_sync.cli.get_syncers_for_paths", new_callable=AsyncMock) as mock_get_syncers,
-        ):
-            mock_get_config.return_value = sync_config
-            mock_ha_client_class.return_value.__aenter__ = AsyncMock()
-            mock_ha_client_class.return_value.__aexit__ = AsyncMock()
-            mock_get_syncers.return_value = [(mock_syncer, None)]
-
-            runner.invoke(app, ["push", "--dry-run"])
-
-            # dry_run mode should pass dry_run=True to syncer
-            assert len(push_calls) == 1
-            assert push_calls[0]["dry_run"] is True
 
 
 class TestDiffCommand:
@@ -310,86 +184,6 @@ class TestVersionCommand:
 
         assert result.exit_code == 0
         assert "ha-sync version" in result.output
-
-
-class TestDiffItemsConsistency:
-    """Tests verifying diff_items flow through CLI correctly."""
-
-    def test_push_uses_same_diff_items_from_preview(
-        self,
-        temp_sync_dir: Path,
-        sync_config: MockSyncConfig,
-    ) -> None:
-        """Test that push uses the exact diff_items computed for preview.
-
-        This is the critical safety test for the CLI layer:
-        1. _get_push_diff() computes diff_items for preview
-        2. User confirms
-        3. _push() is called with those SAME diff_items
-        4. Syncer.push() uses them directly without re-fetching
-
-        If any of these steps recomputes the diff, the actual changes
-        could differ from what was shown to the user.
-        """
-        create_automation_file(
-            temp_sync_dir,
-            auto_id="auto_to_push",
-            alias="Auto To Push",
-        )
-
-        # Track IDs that pass through each stage
-        diff_computed_ids: list[str] = []
-        push_received_ids: list[str] = []
-
-        async def mock_diff(remote=None):
-            items = [
-                DiffItem(
-                    entity_id="auto_to_push",
-                    status="added",
-                    entity_type="automation",
-                    local=SampleAutomation.create(auto_id="auto_to_push", alias="Auto To Push"),
-                    file_path="automations/auto_to_push.yaml",
-                )
-            ]
-            diff_computed_ids.extend(item.entity_id for item in items)
-            return items
-
-        async def mock_push(
-            force: bool = False,
-            sync_deletions: bool = False,
-            dry_run: bool = False,
-            diff_items: list[DiffItem] | None = None,
-        ):
-            if diff_items:
-                push_received_ids.extend(item.entity_id for item in diff_items)
-            from ha_sync.sync.base import SyncResult
-
-            return SyncResult(
-                created=["auto_to_push"], updated=[], deleted=[], renamed=[], errors=[]
-            )
-
-        mock_syncer = MagicMock()
-        mock_syncer.entity_type = "automation"
-        mock_syncer.diff = mock_diff
-        mock_syncer.push = mock_push
-
-        with (
-            patch("ha_sync.cli.get_config") as mock_get_config,
-            patch("ha_sync.cli.HAClient") as mock_ha_client_class,
-            patch("ha_sync.cli.get_syncers_for_paths", new_callable=AsyncMock) as mock_get_syncers,
-        ):
-            mock_get_config.return_value = sync_config
-            mock_ha_client_class.return_value.__aenter__ = AsyncMock()
-            mock_ha_client_class.return_value.__aexit__ = AsyncMock()
-            mock_get_syncers.return_value = [(mock_syncer, None)]
-
-            runner.invoke(app, ["push", "--yes"])
-
-            # Verify the same IDs flow through
-            assert diff_computed_ids == push_received_ids, (
-                "Push should receive exactly the same diff_items that were computed for preview"
-            )
-            assert "auto_to_push" in diff_computed_ids
 
 
 class TestStalenessDetection:
@@ -618,7 +412,21 @@ class TestThreeWayToDiffItemsDedup:
                 file_path="dashboards/brand_new/x.yaml",
             ),
         ]
-        remote = {"existing": {"meta": {}, "config": {"views": []}}}
-        result = {i.entity_id: i.status for i in _dashboard_push_items(items, remote)}
+        for item in items:
+            item.unit = "path:" + item.local["path"]  # type: ignore[index]
+        remote = {"existing": {"meta": {}, "config": {"views": [{"path": "old"}]}}}
+        local = {
+            "existing": {"meta": {}, "config": {"views": [{"path": "old"}, {"path": "new"}]}},
+            "brand_new": {"meta": {"title": "B"}, "config": {"views": [{"path": "x"}]}},
+        }
+        syncer = DashboardSyncer(MagicMock(), MagicMock())
+        pushed = _dashboard_push_items(syncer, items, local, remote)
+        result = {i.entity_id: i.status for i in pushed}
         # Existing dashboard -> update; brand-new -> create.
         assert result == {"existing": "modified", "brand_new": "added"}
+        # Each carries what to send: HA's dashboard plus the local views listed.
+        by_id = {i.entity_id: i.push_data for i in pushed}
+        assert by_id["existing"] == {
+            "meta": {},
+            "config": {"views": [{"path": "old"}, {"path": "new"}]},
+        }

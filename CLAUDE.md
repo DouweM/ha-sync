@@ -6,7 +6,7 @@ You should use uv, ruff, pyright, and pytest.
 Key commands (all accept multiple paths, e.g., `automations/ scripts/`):
 - `sync [PATHS...]`: Bidirectional sync using three-way diff (base/local/remote). Pulls remote changes, pushes local changes, detects conflicts. Supports `--theirs`/`--ours` for conflict resolution.
 - `pull [PATHS...]`: Pull from HA. Uses three-way diff in git repos to preserve local changes in non-conflicting files (no stashing needed).
-- `push [PATHS...]`: Push to HA. Always asks confirmation.
+- `push [PATHS...]`: Push local changes to HA. Three-way: the base is what ha-sync last pushed/pulled (recorded in `.git/ha-sync/`, see `src/ha_sync/state.py`), else HEAD; changes made in HA since are listed, not reverted (`--ours` overrides). Pushes exactly what the preview lists. Always asks confirmation. Exit 1 on errors, 2 if not confirmed, 3 if something was held back.
 - `diff [PATHS...]`: Show differences. Uses three-way diff in git repos (local changes / remote changes / conflicts).
 - `validate [PATHS...] [-t]`: Validate YAML. Use `-t` to also validate templates against HA.
 - `render <VIEW_PATH> [-u USER]`: Render a dashboard view as CLI text. Always pass `-u Douwe`. Use when asked to "show" or "render" a dashboard. If icons are missing or display incorrectly, fix the `ICON_EMOJI` mapping in `src/ha_sync/render.py` first - don't assume the dashboard YAML needs icon specifications.

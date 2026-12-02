@@ -132,9 +132,27 @@ ha-sync push --all                # Push all files, not just changed
 
 ha-sync push --sync-deletions     # Delete remote entities not locally
 ha-sync push --dry-run            # Preview without changes
+ha-sync push --ours               # Also overwrite what was changed in HA
 ```
 
-Always shows a preview and asks for confirmation.
+Always shows a preview and asks for confirmation, and pushes exactly what the
+preview lists. In a git repo only what changed locally since ha-sync last
+synced it is pushed. Anything changed in HA's UI since then is listed and left
+alone, and so are conflicts: `diff` shows them, `sync` takes HA's version
+(replacing your file), and `--ours` overwrites HA's with your file. A
+dashboard is pushed per view: HA's dashboard is sent with only the listed
+views, `_meta` and view order replaced, and `_meta` changes (title, icon,
+sidebar) are applied too. A changed automation `id` is pushed as a rename.
+
+Exit codes: 1 if anything failed, 2 if not confirmed (including no terminal to
+confirm on without `--yes`), 3 if something the paths named was held back.
+
+"Since ha-sync last synced it": after every entity it pushes or pulls,
+ha-sync records what both sides then had, in `.git/ha-sync/` (per checkout,
+never committed). That record is the three-way base for the entity, and
+HEAD is the base for anything it hasn't synced yet. So you can push, edit and
+push again, or commit before pushing, without either reading as a conflict.
+`pull`, `sync` and `diff` use the same base.
 
 ### diff
 

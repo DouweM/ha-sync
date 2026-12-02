@@ -4,9 +4,9 @@ import asyncio
 import shutil
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import logfire
 import typer
@@ -16,6 +16,7 @@ from rich.table import Table
 from ha_sync import __version__
 from ha_sync.client import HAClient
 from ha_sync.config import SyncConfig, get_config
+from ha_sync.state import SyncState
 from ha_sync.sync import (
     AutomationSyncer,
     DashboardSyncer,
@@ -25,15 +26,17 @@ from ha_sync.sync import (
     ScriptSyncer,
     TemplateSyncer,
 )
-from ha_sync.sync.base import BaseSyncer, DiffItem
+from ha_sync.sync.base import BaseSyncer, DiffItem, SyncResult
 from ha_sync.sync.config_entries import (
     CONFIG_ENTRY_HELPER_DOMAINS,
     ConfigEntrySyncer,
     discover_helper_domains,
 )
+from ha_sync.sync.dashboards import META_UNIT, ORDER_UNIT, ViewKeyCollision
 from ha_sync.sync.three_way import ThreeWayDiffItem, ThreeWayDiffResult, compute_three_way_diff
 from ha_sync.utils import (
     dump_yaml,
+    git_has_commits,
     is_git_repo,
 )
 from ha_sync.validation import (
@@ -270,6 +273,7 @@ async def get_syncers_for_paths(
 
     # Build result: for each syncer, use filters only if ALL requests had filters
     result: list[tuple[BaseSyncer, list[Path] | None]] = []
+    state: SyncState | Literal[False] | None = None
     seen_keys: set[tuple[type[BaseSyncer], str | None]] = set()
 
     for key in list(syncer_filters.keys()) + list(syncer_has_no_filter):
@@ -287,11 +291,33 @@ async def get_syncers_for_paths(
         if key in syncer_has_no_filter:
             result.append((syncer, None))
         else:
-            # Files named one by one: read only what they hold from HA.
+            # Files named one by one: read only what they hold from HA, and
+            # what they held when ha-sync last synced them.
+            if state is None:
+                state = SyncState.for_checkout(config.url) or False
+            if state:
+                syncer.recorded_ids_lookup = _recorded_ids_lookup(state, syncer)
             syncer.limit_remote_to_files(syncer_filters[key])
             result.append((syncer, syncer_filters[key]))
 
     return result
+
+
+def _recorded_ids_lookup(state: SyncState, syncer: BaseSyncer) -> Callable[[Path], set[str]]:
+    """file -> the ids ha-sync last pushed from that file (see previous_ids).
+
+    An `id` changed and committed but never pushed is no longer in the file
+    or at HEAD; only the record still knows the id HA has for that file.
+    """
+
+    def lookup(path: Path) -> set[str]:
+        return {
+            key
+            for key, value in state.recorded(syncer).items()
+            if isinstance(value, dict) and value.get("_filename") == path.name
+        }
+
+    return lookup
 
 
 @app.command()
@@ -719,27 +745,32 @@ async def _get_diff_items(config: SyncConfig, paths: list[str] | None) -> list[D
 
 
 def _matches_filter(file_path: str, file_filter: Path) -> bool:
-    """Check if a file path matches the filter.
+    """Whether a path filter names this file, by whole path components.
 
-    Handles these cases:
-    1. file_path starts with filter (e.g., filter="automations/", file_path="automations/foo.yaml")
-    2. file_path equals filter exactly
-    3. filter is a file within file_path directory (e.g., filter="dashboards/welcome/00_oasis.yaml",
-       file_path="dashboards/welcome" - filter is under the file_path directory)
+    - A directory filter matches what is under it: `automations` matches
+      `automations/foo.yaml`, but `helpers/input_text/next_flight` matches
+      neither `next_flight_time.yaml` nor anything but itself and what's
+      under it.
+    - A file filter matches that file exactly; a filter without the `.yaml`
+      suffix also names `<filter>.yaml`.
+    - A file filter inside a directory item's path matches it: dashboards are
+      diffed two-way as one directory (`dashboards/welcome`), and
+      `dashboards/welcome/00_oasis.yaml` is in it.
     """
-    filter_str = str(file_filter)
-    file_path_obj = Path(file_path)
-
-    # Direct match or prefix match
-    if file_path.startswith(filter_str) or file_path == filter_str:
+    path_parts = Path(file_path).parts
+    filter_parts = file_filter.parts
+    if not filter_parts:
         return True
 
-    # Check if filter is a file within the file_path directory
-    # This handles dashboards where file_path is a directory like "dashboards/welcome"
-    # but the user specifies a file like "dashboards/welcome/00_oasis.yaml"
+    if path_parts[: len(filter_parts)] == filter_parts:
+        return True
+    if not file_filter.suffix and path_parts == (*filter_parts[:-1], f"{filter_parts[-1]}.yaml"):
+        return True
+
+    # A file within a directory item (two-way dashboard items)
+    file_path_obj = Path(file_path)
     if file_filter.suffix and not file_path_obj.suffix:
-        # filter is a file, file_path is a directory
-        return file_filter.parent == file_path_obj
+        return file_filter.parent.parts == path_parts
 
     return False
 
@@ -832,6 +863,8 @@ def _display_diff_items(
         color = status_colors.get(item.status, "white")
         label = status_labels.get(item.status, item.status)
         display_path = _display_path(item.file_path, item.entity_id, moved)
+        if item.status == "renamed" and item.new_id and item.new_id not in display_path:
+            display_path += f" ({item.entity_id} -> {item.new_id})"
 
         console.print(f"[{color}]{label}[/{color}] {display_path}")
 
@@ -891,6 +924,10 @@ def _display_diff_items(
         console.print()  # Blank line between items
 
 
+# Exit code when nothing was done because it wasn't confirmed (1 is an error).
+EXIT_ABORTED = 2
+
+
 def _ask_confirmation(action: str = "proceed") -> bool:
     """Ask user for confirmation.
 
@@ -903,9 +940,24 @@ def _ask_confirmation(action: str = "proceed") -> bool:
     try:
         response = console.input(f"[bold]Do you want to {action}?[/bold] [y/N] ")
         return response.lower() in ("y", "yes")
-    except (EOFError, KeyboardInterrupt):
+    except EOFError:
+        console.print()
+        console.print("[red]No answer (no terminal?): pass --yes to go ahead without asking.[/red]")
+        return False
+    except KeyboardInterrupt:
         console.print()
         return False
+
+
+def _confirm_or_abort(action: str) -> None:
+    """Ask, and exit with EXIT_ABORTED unless the answer is yes.
+
+    An abort isn't a success: a script running this without a terminal (and
+    without --yes) must not read "nothing to do" from the exit code.
+    """
+    if not _ask_confirmation(action):
+        console.print("[dim]Aborted[/dim]")
+        raise typer.Exit(EXIT_ABORTED)
 
 
 @app.command()
@@ -962,6 +1014,9 @@ async def _pull_three_way(
 
     console.print("[bold]Fetching changes from Home Assistant...[/bold]\n")
 
+    state = SyncState.for_checkout(config.url)
+    results: list[ThreeWayDiffResult] = []
+
     async with HAClient(config.url, config.token) as client:
         syncers_with_filters = await get_syncers_for_paths(client, config, paths)
 
@@ -979,7 +1034,8 @@ async def _pull_three_way(
             remote = await syncer.get_remote_entities()
 
             fp_fn = _get_file_path_fn(syncer, local, remote)
-            tw_result, merged_remote = _compute_syncer_three_way(syncer, base, local, remote)
+            tw_result, _ = _compute_syncer_three_way(syncer, base, local, remote, state)
+            results.append(tw_result)
 
             # For pull, we care about:
             # - remote_only items (will be pulled)
@@ -996,10 +1052,12 @@ async def _pull_three_way(
                 # files HA lacks; count them here, within the pulled paths.
                 deleted = {i.entity_id for i in remote_items if i.remote_status == "deleted"}
                 orphans = _orphan_count(syncer, local, remote, file_filters, targets, deleted)
-                syncer_diffs.append((syncer, remote_items, conflicts, merged_remote, orphans))
+                syncer_diffs.append((syncer, remote_items, conflicts, remote, orphans))
 
+        refused = _print_refused(results)
         if not syncer_diffs and not rename_plans:
             console.print("[dim]No changes to pull[/dim]")
+            _exit_on_failure(True, refused)
             return
 
         # Show preview
@@ -1021,47 +1079,29 @@ async def _pull_three_way(
             console.print("\n[yellow]Resolve conflicts with sync --theirs or --ours.[/yellow]\n")
 
         if dry_run:
+            _exit_on_failure(True, refused)
             return
 
         # Ask for confirmation
-        if not yes and not _ask_confirmation("pull these changes"):
-            console.print("[dim]Aborted[/dim]")
-            raise typer.Exit(0)
+        if not yes:
+            _confirm_or_abort("pull these changes")
 
         # Second pass: execute. Files move to their ids first, so what is
         # pulled next lands in (and is compared with) the right file.
         renamed_ok = _apply_rename_plans(rename_plans)
+        errors = refused
 
         for syncer, remote_items, _conflicts, remote, orphans in syncer_diffs:
             if not remote_items:
                 continue
 
             console.print(f"\n[bold]Pulling {syncer.entity_type}s...[/bold]")
-
-            # Split into additions/modifications vs deletions
-            remote_to_pull = {
-                item.entity_id: remote[item.entity_id]
-                for item in remote_items
-                if item.remote_status != "deleted" and item.entity_id in remote
-            }
-            remote_deletions = [item for item in remote_items if item.remote_status == "deleted"]
-
-            if remote_to_pull:
-                await syncer.pull(
-                    sync_deletions=False,
-                    dry_run=False,
-                    remote=remote_to_pull,
-                    report_orphans=False,
-                )
-
-            # Handle remote deletions: delete local files
-            if remote_deletions:
-                _delete_local_files(syncer, remote_deletions)
-
+            errors += await _pull_selected(syncer, remote_items, remote, state)
             _print_orphans(syncer, orphans)
 
-        if not renamed_ok:
-            raise typer.Exit(1)
+        if state is not None:
+            state.save()
+        _exit_on_failure(renamed_ok, errors)
 
 
 def _delete_local_files(syncer: BaseSyncer, items: Sequence[ThreeWayDiffItem | DiffItem]) -> None:
@@ -1111,6 +1151,135 @@ def _delete_local_files(syncer: BaseSyncer, items: Sequence[ThreeWayDiffItem | D
             else:
                 file_path.unlink()
             console.print(f"  [red]Deleted[/red] {rel_path}")
+
+
+def _report_errors(result: SyncResult) -> int:
+    """Print a syncer's error count, if any, and return it."""
+    if result.has_errors:
+        console.print(f"  [red]Completed with {len(result.errors)} error(s)[/red]")
+    return len(result.errors)
+
+
+def _exit_on_failure(renamed_ok: bool, errors: int) -> None:
+    """Exit 1 when anything failed, so a script (or agent) can tell."""
+    if errors:
+        console.print(f"\n[red]{errors} error(s); see above.[/red]")
+    elif not renamed_ok:
+        console.print("\n[yellow]Some files weren't renamed; see above.[/yellow]")
+    if errors or not renamed_ok:
+        raise typer.Exit(1)
+
+
+async def _pull_selected(
+    syncer: BaseSyncer,
+    items: Sequence[ThreeWayDiffItem],
+    remote: dict[str, dict[str, Any]],
+    state: SyncState | None,
+) -> int:
+    """Write what HA has for these items (and only these), record it; returns
+    the error count.
+
+    A dashboard is written as the local one with just the listed views (and
+    `_meta`, and the view order) taken from HA: the views next to them,
+    changed in HA or not, stay as they are until they are listed too.
+    """
+    if isinstance(syncer, DashboardSyncer):
+        errors = 0
+        local = syncer.get_local_entities()  # fresh: a sync may just have written
+        payload: dict[str, dict[str, Any]] = {}
+        units = _dashboard_units(items)
+        gone: list[ThreeWayDiffItem] = []
+        for dir_name, keys in units.items():
+            if dir_name not in remote:
+                gone.append(next(i for i in items if i.entity_id == dir_name))
+                continue
+            try:
+                payload[dir_name] = syncer.merge_views(
+                    local.get(dir_name), remote[dir_name], keys, source_is_local=False
+                )
+            except ViewKeyCollision as e:
+                console.print(f"  [red]Error[/red] {dir_name}: views collide ({e})")
+                errors += 1
+        if payload:
+            result = await syncer.pull(
+                sync_deletions=False, dry_run=False, remote=payload, report_orphans=False
+            )
+            errors += _report_errors(result)
+            for dir_name in payload:
+                _record_dashboard_units(
+                    state, syncer, dir_name, remote[dir_name], units[dir_name], False, result
+                )
+        if gone:
+            from ha_sync.utils import relative_path
+
+            _delete_local_files(
+                syncer,
+                [
+                    DiffItem(
+                        i.entity_id,
+                        "deleted",
+                        file_path=relative_path(syncer.local_path / i.entity_id),
+                    )
+                    for i in gone
+                ],
+            )
+            if state is not None:
+                for item in gone:
+                    state.forget_dashboard(syncer, item.entity_id)
+        return errors
+
+    to_pull = {
+        item.entity_id: remote[item.entity_id]
+        for item in items
+        if item.remote_status != "deleted" and item.entity_id in remote
+    }
+    deletions = [item for item in items if item.remote_status == "deleted"]
+    errors = 0
+    if to_pull:
+        result = await syncer.pull(
+            sync_deletions=False, dry_run=False, remote=to_pull, report_orphans=False
+        )
+        errors += _report_errors(result)
+        _record_synced(state, syncer, dict(to_pull), result)
+    if deletions:
+        _delete_local_files(syncer, deletions)
+        _record_synced(state, syncer, {item.entity_id: None for item in deletions})
+    return errors
+
+
+async def _push_selected(
+    syncer: BaseSyncer,
+    items: list[ThreeWayDiffItem],
+    local: dict[str, dict[str, Any]],
+    remote: dict[str, dict[str, Any]],
+    state: SyncState | None,
+    sync_deletions: bool,
+) -> int:
+    """Push these three-way items (and only these), record them; returns the
+    error count. Deletions only go with `sync_deletions`."""
+    if isinstance(syncer, DashboardSyncer):
+        try:
+            push_items = _dashboard_push_items(syncer, items, local, remote)
+        except ViewKeyCollision as e:
+            console.print(f"  [red]Error[/red] views collide ({e})")
+            return 1
+        if not push_items:
+            return 0
+        result = await syncer.push(
+            sync_deletions=sync_deletions, dry_run=False, diff_items=push_items
+        )
+        plan = PushPlan(syncer, actions=push_items, local=local, units=_dashboard_units(items))
+        _record_push(plan, result, state)
+        return _report_errors(result)
+
+    push_items = _three_way_to_diff_items(items, direction="push")
+    if not sync_deletions:
+        push_items = [item for item in push_items if item.status != "deleted"]
+    if not push_items:
+        return 0
+    result = await syncer.push(sync_deletions=sync_deletions, dry_run=False, diff_items=push_items)
+    _record_push(PushPlan(syncer, actions=push_items, local=local), result, state)
+    return _report_errors(result)
 
 
 type RenameInclude = Callable[[Path], bool] | None
@@ -1364,13 +1533,13 @@ async def _pull_two_way(
         if dry_run:
             return
 
-        if not yes and not _ask_confirmation("pull these changes"):
-            console.print("[dim]Aborted[/dim]")
-            raise typer.Exit(0)
+        if not yes:
+            _confirm_or_abort("pull these changes")
 
         # Files move to their ids first, so what is pulled next lands in the
         # right file and nothing else moves.
         renamed_ok = _apply_rename_plans(rename_plans)
+        errors = 0
 
         for syncer, file_filters, items, remote, targets in pulls:
             if not items:
@@ -1395,14 +1564,12 @@ async def _pull_two_way(
                         syncer, _orphan_count(syncer, local, remote, file_filters, targets)
                     )
 
-            if result.has_errors:
-                console.print(f"  [yellow]Completed with {len(result.errors)} errors[/yellow]")
-            elif result.has_changes:
+            errors += _report_errors(result)
+            if not result.has_errors and result.has_changes:
                 total = len(result.created) + len(result.updated) + len(result.deleted)
                 console.print(f"  [green]Synced {total} entities[/green]")
 
-        if not renamed_ok:
-            raise typer.Exit(1)
+        _exit_on_failure(renamed_ok, errors)
 
 
 @app.command()
@@ -1427,46 +1594,546 @@ def push(
         bool,
         typer.Option("--dry-run", "-n", help="Show what would be done without making changes"),
     ] = False,
+    ours: Annotated[
+        bool,
+        typer.Option(
+            "--ours",
+            help="Also push what changed in HA since the last commit (conflicts included), "
+            "overwriting HA's version with the local files",
+        ),
+    ] = False,
 ) -> None:
-    """Push local files to Home Assistant.
+    """Push local changes to Home Assistant.
 
-    By default, shows a preview of changes and asks for confirmation.
+    In a git repo, only what changed locally since the last commit is pushed
+    (base = HEAD, as sync and pull do): what was changed in HA since then is
+    listed and left alone (run sync to pull it, or pass --ours), so a push
+    never reverts an edit made in HA's UI. Shows a preview and asks for
+    confirmation; exactly what the preview lists is pushed. Exits 1 if
+    anything failed, 2 if not confirmed.
     """
-    with logfire.span("ha-sync push", paths=paths, all=all_items, dry_run=dry_run, yes=yes):
+    with logfire.span(
+        "ha-sync push", paths=paths, all=all_items, dry_run=dry_run, yes=yes, ours=ours
+    ):
         config = get_config()
         if not config.url or not config.token:
             console.print("[red]Missing HA_URL or HA_TOKEN.[/red] Set them in .env file.")
             raise typer.Exit(1)
 
-        if dry_run:
-            console.print("[cyan]Dry run mode - no changes will be made[/cyan]\n")
-            _print_rename_plans(asyncio.run(_plan_renames_for_paths(config, paths)))
-            asyncio.run(_push(config, paths, all_items, sync_deletions, dry_run=True))
-            return
-
-        # Get diff preview
-        console.print("[bold]Comparing local files with Home Assistant...[/bold]\n")
-        diff_items, rename_plans = asyncio.run(
-            _get_push_diff(config, paths, all_items, sync_deletions)
+        asyncio.run(
+            _push(
+                config,
+                paths,
+                all_items=all_items,
+                sync_deletions=sync_deletions,
+                dry_run=dry_run,
+                yes=yes,
+                ours=ours,
+            )
         )
 
-        if not diff_items and not rename_plans:
-            console.print("[dim]No changes to push[/dim]")
-            return
 
-        # Record file states for staleness detection
-        file_states = {**_record_file_states(diff_items), **_rename_file_states(rename_plans)}
+@dataclass
+class PushPlan:
+    """What push does with one syncer, decided once and shown before it happens."""
+
+    syncer: BaseSyncer
+    # Handed to `syncer.push` as they are: never None, so it never re-diffs.
+    actions: list[DiffItem] = field(default_factory=lambda: list[DiffItem]())
+    # The preview's lines: the actions, except a dashboard's, shown per view.
+    shown: list[DiffItem] = field(default_factory=lambda: list[DiffItem]())
+    # Changed in HA since ha-sync last synced it: not pushed, unless --ours.
+    changed_in_ha: list[DiffItem] = field(default_factory=lambda: list[DiffItem]())
+    # Changed on both sides: not pushed, unless --ours.
+    conflicts: list[DiffItem] = field(default_factory=lambda: list[DiffItem]())
+    # Back at HEAD's version while HA has what was last pushed: pushing would
+    # revert HA. Not pushed, unless --ours.
+    reverting: list[DiffItem] = field(default_factory=lambda: list[DiffItem]())
+    # Deleted locally: not pushed without --sync-deletions.
+    deleted_locally: list[DiffItem] = field(default_factory=lambda: list[DiffItem]())
+    # Files push renames (automations follow their alias): current -> new.
+    moved: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    # Not pushed because it can't be done safely: name -> why.
+    refused: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    # The local entities, as planned from (what is recorded once pushed).
+    local: dict[str, dict[str, Any]] = field(default_factory=lambda: dict[str, dict[str, Any]]())
+    # Dashboards: the units each pushed dashboard takes from the local files.
+    units: dict[str, set[str]] = field(default_factory=lambda: dict[str, set[str]]())
+
+
+async def _plan_push(
+    syncer: BaseSyncer,
+    file_filters: list[Path] | None,
+    targets: dict[str, str],
+    *,
+    state: SyncState | None,
+    three_way: bool,
+    all_items: bool,
+    ours: bool,
+    sync_deletions: bool,
+) -> PushPlan:
+    """Decide what pushing this syncer's (filtered) files does.
+
+    Three-way: an entity changed locally since ha-sync last synced it (or
+    since HEAD, for one it never has; see ha_sync.state) is pushed; one HA
+    changed since then is held back, as is a conflict, unless `ours`.
+    Two-way (no git history) the base is HA itself, so every local difference
+    counts as a local change.
+
+    What to send comes from the syncer's own two-way diff (renames included),
+    so `syncer.push` gets the items it understands; the three-way diff only
+    decides which of them go.
+    """
+    remote = await syncer.get_remote_entities()
+    local = syncer.get_local_entities()
+    head = syncer.get_base_entities() if three_way else remote
+
+    if isinstance(syncer, DashboardSyncer):
+        return await _plan_dashboard_push(
+            syncer,
+            file_filters,
+            head,
+            local,
+            remote,
+            state=state if three_way else None,
+            all_items=all_items,
+            ours=ours,
+            sync_deletions=sync_deletions,
+        )
+
+    tw_result, _ = _compute_syncer_three_way(
+        syncer, head, local, remote, state if three_way else None
+    )
+    where: dict[str, str] = {}
+    for item in tw_result.local_only:
+        where[item.entity_id] = "reverts" if item.reverts else "local"
+    for item in tw_result.remote_only:
+        where[item.entity_id] = "remote"
+    for item in tw_result.conflicts:
+        where[item.entity_id] = "both"
+
+    two_way = await syncer.diff(remote=remote)
+
+    if isinstance(syncer, AutomationSyncer):
+        # A file whose `id` changed is one automation renamed, not one
+        # deleted (left running without --sync-deletions) and one created.
+        # What each file held before: HEAD's, and what ha-sync last pushed.
+        before = dict(head)
+        if state is not None and three_way:
+            for old, value in state.recorded(syncer).items():
+                if isinstance(value, dict) and value.get("_filename") and old not in before:
+                    before[old] = value
+        id_changes = {
+            old: new
+            for old, new in syncer.id_changes(before, local).items()
+            if old in remote and new not in remote
+        }
+        if id_changes:
+            fp_fn = _get_file_path_fn(syncer, local, remote)
+            renamed = set(id_changes) | set(id_changes.values())
+            two_way = [item for item in two_way if item.entity_id not in renamed]
+            two_way += [
+                DiffItem(
+                    entity_id=old,
+                    status="renamed",
+                    entity_type=syncer.entity_type,
+                    local=local[new],
+                    remote=remote[old],
+                    new_id=new,
+                    file_path=fp_fn(new) if fp_fn else None,
+                )
+                for old, new in id_changes.items()
+            ]
+
+    if file_filters:
+        two_way = _filter_diff_items(two_way, file_filters, targets)
+
+    plan = PushPlan(syncer, local=local)
+    for item in two_way:
+        ids = [item.entity_id] + ([item.new_id] if item.status == "renamed" and item.new_id else [])
+        sides = {where[i] for i in ids if i in where}
+        # The new id committed but never pushed reads as gone from HA, which
+        # never had it: the rename is the local change.
+        if (
+            item.status == "renamed"
+            and item.new_id
+            and where.get(item.new_id) == "remote"
+            and not (state and item.new_id in state.recorded(syncer))
+        ):
+            sides = {where[item.entity_id]} if item.entity_id in where else {"local"}
+
+        if item.status == "deleted" and not sync_deletions:
+            # HA has it, the files don't. Listed when the file was deleted since
+            # it was last synced; an entity that is new in HA isn't a local change.
+            if sides == {"local"}:
+                plan.deleted_locally.append(item)
+            continue
+
+        if all_items or (ours and sides):
+            plan.actions.append(item)
+        elif "remote" in sides:
+            plan.changed_in_ha.append(item)
+        elif "both" in sides:
+            plan.conflicts.append(item)
+        elif "reverts" in sides:
+            plan.reverting.append(item)
+        elif "local" in sides:
+            plan.actions.append(item)
+        # else: unchanged on both sides since last synced; the two-way
+        # difference is only how each side is written.
+
+    if all_items:
+        # --all pushes the unchanged ones too.
+        listed = {i for item in two_way for i in (item.entity_id, item.new_id) if i}
+        fp_fn = _get_file_path_fn(syncer, local, remote)
+        for entity_id in local:
+            if entity_id in listed or entity_id not in remote:
+                continue
+            file_path = fp_fn(entity_id) if fp_fn else None
+            if file_filters and not _path_matches(file_path, file_filters, targets):
+                continue
+            plan.actions.append(
+                DiffItem(
+                    entity_id=entity_id,
+                    status="modified",
+                    entity_type=syncer.entity_type,
+                    file_path=file_path,
+                )
+            )
+
+    plan.shown = list(plan.actions)
+
+    if isinstance(syncer, AutomationSyncer):
+        from ha_sync.utils import relative_path
+
+        for item in plan.actions:
+            if item.status in ("added", "modified") and item.entity_id in local:
+                move = syncer.alias_rename(item.entity_id, local[item.entity_id])
+                if move:
+                    plan.moved[relative_path(move[0])] = relative_path(move[1])
+    return plan
+
+
+async def _plan_dashboard_push(
+    syncer: DashboardSyncer,
+    file_filters: list[Path] | None,
+    head: dict[str, dict[str, Any]],
+    local: dict[str, dict[str, Any]],
+    remote: dict[str, dict[str, Any]],
+    *,
+    state: SyncState | None,
+    all_items: bool,
+    ours: bool,
+    sync_deletions: bool,
+) -> PushPlan:
+    """A dashboard push, decided per view.
+
+    HA saves a dashboard whole, so what is sent is HA's dashboard with only
+    the pushed views (and `_meta`, and the view order) replaced by the local
+    ones: a view filter, or a view changed in HA, never has the other views
+    overwritten. A dashboard whose views can't be told apart is refused.
+    """
+    from ha_sync.utils import relative_path
+
+    plan = PushPlan(syncer, local=local)
+    two_way = await syncer.diff(remote=remote)
+    if file_filters:
+        two_way = _filter_diff_items(two_way, file_filters)
+
+    # Whole dashboards: url_path renames and dashboards gone locally.
+    whole: set[str] = set()
+    for item in two_way:
+        if item.status == "renamed":
+            whole.add(item.entity_id)
+            plan.actions.append(item)
+        elif item.status == "deleted":
+            whole.add(item.entity_id)
+            if sync_deletions:
+                plan.actions.append(item)
+            elif item.entity_id in head:
+                plan.deleted_locally.append(item)
+
+    if all_items:
+        for item in two_way:
+            if item.entity_id not in whole and item.status in ("added", "modified"):
+                whole.add(item.entity_id)
+        for dir_name in local:
+            dir_path = relative_path(syncer.local_path / dir_name)
+            if dir_name in whole or dir_name not in remote:
+                continue
+            if file_filters and not any(_matches_filter(dir_path, f) for f in file_filters):
+                continue
+            whole.add(dir_name)
+        for dir_name in sorted(whole - {i.entity_id for i in plan.actions}):
+            if dir_name not in local:
+                continue
+            plan.actions.append(
+                DiffItem(
+                    entity_id=dir_name,
+                    status="modified" if dir_name in remote else "added",
+                    entity_type=syncer.entity_type,
+                    file_path=relative_path(syncer.local_path / dir_name),
+                    update_meta=True,
+                )
+            )
+        plan.shown = list(plan.actions)
+        return plan
+
+    tw_result, _ = _compute_syncer_three_way(syncer, head, local, remote, state)
+    for dir_name, why in tw_result.refused.items():
+        dir_path = relative_path(syncer.local_path / dir_name)
+        if not file_filters or any(
+            _matches_filter(dir_path, f) or Path(dir_path) in f.parents for f in file_filters
+        ):
+            plan.refused[dir_path] = why
+
+    def selected(items: list[ThreeWayDiffItem]) -> list[ThreeWayDiffItem]:
+        items = [i for i in items if i.entity_id not in whole and i.entity_id in local]
+        if file_filters:
+            items = _filter_three_way_items(items, file_filters)
+        return items
+
+    pushed = [i for i in selected(tw_result.local_only) if not i.reverts]
+    held_back = [i for i in selected(tw_result.local_only) if i.reverts]
+    held_remote = selected(tw_result.remote_only)
+    held_both = selected(tw_result.conflicts)
+    if ours:
+        pushed += held_back + held_remote + held_both
+        held_back, held_remote, held_both = [], [], []
+
+    plan.shown += [i for i in plan.actions]
+    plan.shown += [_view_item(i) for i in pushed]
+    plan.changed_in_ha = [_view_item(i) for i in held_remote]
+    plan.conflicts = [_view_item(i) for i in held_both]
+    plan.reverting = [_view_item(i) for i in held_back]
+
+    plan.units = _dashboard_units(pushed)
+    for dir_name, keys in sorted(plan.units.items()):
+        plan.actions.append(
+            DiffItem(
+                entity_id=dir_name,
+                status="modified" if dir_name in remote else "added",
+                entity_type=syncer.entity_type,
+                file_path=relative_path(syncer.local_path / dir_name),
+                push_data=syncer.merge_views(remote.get(dir_name), local[dir_name], keys),
+                update_meta=META_UNIT in keys,
+            )
+        )
+    return plan
+
+
+def _view_item(item: ThreeWayDiffItem) -> DiffItem:
+    """A dashboard view's three-way item, as a push preview line (HA -> local)."""
+    if item.local is None:
+        status = "deleted"
+    elif item.remote is None:
+        status = "added"
+    else:
+        status = "modified"
+    file_path = item.file_path
+    if item.unit == ORDER_UNIT and file_path:
+        file_path = f"{file_path} (view order)"
+    return DiffItem(
+        entity_id=item.entity_id,
+        status=status,
+        entity_type=item.entity_type,
+        local=item.local,
+        remote=item.remote,
+        file_path=file_path,
+    )
+
+
+def _print_held(items: list[DiffItem], heading: str, hint: str) -> None:
+    """List what push leaves alone, and why."""
+    if not items:
+        return
+    console.print(f"[bold yellow]{heading}[/bold yellow]")
+    console.print(f"[dim]{hint}[/dim]\n")
+    for item in sorted(items, key=lambda x: x.file_path or x.entity_id):
+        console.print(f"  [yellow]{item.status}[/yellow] {item.file_path or item.entity_id}")
+        if item.status == "modified" and item.local and item.remote:
+            _print_yaml_diff(item.remote, item.local, "HA", "local file")
+    console.print()
+
+
+def _record_push(plan: PushPlan, result: SyncResult, state: SyncState | None) -> None:
+    """After a push: what HA now has, for each entity it took."""
+    if state is None:
+        return
+    syncer = plan.syncer
+    if isinstance(syncer, DashboardSyncer):
+        failed = {d for d, _ in result.errors}
+        for item in plan.actions:
+            if item.entity_id in failed:
+                continue
+            if item.status == "deleted":
+                state.forget_dashboard(syncer, item.entity_id)
+            elif item.entity_id in plan.units:
+                _record_dashboard_units(
+                    state,
+                    syncer,
+                    item.entity_id,
+                    plan.local.get(item.entity_id),
+                    plan.units[item.entity_id],
+                    by_position=True,
+                )
+        return
+
+    from ha_sync.sync.base import ConfigEntryBasedSyncer
+    from ha_sync.sync.config_entries import ConfigEntrySyncer
+
+    # A created config entry gets its id from HA; the next pull names it.
+    new_ids_from_ha = isinstance(syncer, ConfigEntrySyncer | ConfigEntryBasedSyncer)
+    synced: dict[str, dict[str, Any] | None] = {}
+    for item in plan.actions:
+        if item.status == "renamed" and item.new_id:
+            if item.new_id in plan.local and item.entity_id not in {e for e, _ in result.errors}:
+                synced[item.entity_id] = None
+                synced[item.new_id] = plan.local[item.new_id]
+        elif item.status == "deleted":
+            synced[item.entity_id] = None
+        elif item.entity_id in plan.local and not (item.status == "added" and new_ids_from_ha):
+            synced[item.entity_id] = plan.local[item.entity_id]
+    _record_synced(state, syncer, synced, result)
+
+
+REVERT_HINT = (
+    "Your file matches the committed version, which differs from what ha-sync last pushed "
+    "(and HA still has): ha-sync can't tell whether that's a revert (checkout, stash, reset) "
+    "or a rewritten commit (amend, rebase, squash). `ha-sync sync --theirs` puts HA's "
+    "version in your file; `push --ours` pushes your file over it."
+)
+
+# Exit code when the paths named something push held back (changed in HA,
+# or on both sides): nothing failed, but not everything asked for was done.
+EXIT_HELD_BACK = 3
+
+
+async def _push(
+    config: SyncConfig,
+    paths: list[str] | None,
+    *,
+    all_items: bool = False,
+    sync_deletions: bool = False,
+    dry_run: bool = False,
+    yes: bool = False,
+    ours: bool = False,
+) -> None:
+    """Preview, confirm and push, all from one plan.
+
+    Each syncer is handed exactly the items its preview listed (an empty
+    syncer isn't called at all), so the push can't do more than was shown.
+    """
+    if dry_run:
+        console.print("[cyan]Dry run mode - no changes will be made[/cyan]\n")
+
+    three_way = is_git_repo() and git_has_commits()
+    if not three_way:
+        console.print(
+            "[yellow]Not in a git repo with commits: comparing local files with HA only, "
+            "so anything changed in HA's UI since your last pull will be overwritten.[/yellow]\n"
+        )
+    state = SyncState.for_checkout(config.url) if three_way else None
+
+    console.print("[bold]Comparing local files with Home Assistant...[/bold]\n")
+
+    async with HAClient(config.url, config.token) as client:
+        syncers_with_filters = await get_syncers_for_paths(client, config, paths)
+
+        plans: list[PushPlan] = []
+        rename_plans: list[RenamePlan] = []
+        for syncer, file_filters in syncers_with_filters:
+            targets, rename_plan = _plan_renames(syncer, file_filters)
+            if rename_plan:
+                rename_plans.append(rename_plan)
+            plans.append(
+                await _plan_push(
+                    syncer,
+                    file_filters,
+                    targets,
+                    state=state,
+                    three_way=three_way,
+                    all_items=all_items,
+                    ours=ours,
+                    sync_deletions=sync_deletions,
+                )
+            )
+
+        shown = [item for plan in plans for item in plan.shown]
+        held = [
+            item for plan in plans for item in plan.changed_in_ha + plan.conflicts + plan.reverting
+        ]
+        refused = {name: why for plan in plans for name, why in plan.refused.items()}
+        moved = _moved_paths(rename_plans)
+        for plan in plans:
+            moved.update(plan.moved)
 
         # Show preview. Config entry helper files move to their ids first, like
         # pull and sync do, so nothing moves without being listed here.
+        for name, why in refused.items():
+            console.print(f"[red]Not pushing {name}:[/red] {why}\n")
         _print_rename_plans(rename_plans)
-        if diff_items:
-            _display_diff_items(diff_items, direction="push", moved=_moved_paths(rename_plans))
+        _print_held(
+            [item for plan in plans for item in plan.changed_in_ha],
+            "Changed in HA since ha-sync last synced it (not pushed):",
+            "See what changed with `ha-sync diff`. `ha-sync sync` takes HA's version "
+            "(replacing your file); `push --ours` overwrites HA's with your file.",
+        )
+        _print_held(
+            [item for plan in plans for item in plan.conflicts],
+            "Changed both in your files and in HA (not pushed):",
+            "Compare with `ha-sync diff`. `push --ours` overwrites HA's version with your file; "
+            "`sync --theirs` replaces your file with HA's.",
+        )
+        _print_held(
+            [item for plan in plans for item in plan.reverting],
+            "Back at the committed version, not what ha-sync last pushed (not pushed):",
+            REVERT_HINT,
+        )
+        _print_held(
+            [item for plan in plans for item in plan.deleted_locally],
+            "Deleted locally (not pushed without --sync-deletions):",
+            "HA keeps these until you push with --sync-deletions.",
+        )
 
-        # Ask for confirmation unless --yes
-        if not yes and not _ask_confirmation("push these changes"):
-            console.print("[dim]Aborted[/dim]")
-            raise typer.Exit(0)
+        def finish(errors: int = 0, renamed_ok: bool = True) -> None:
+            if state is not None:
+                state.save()
+            _exit_on_failure(renamed_ok, errors + len(refused))
+            if held:
+                console.print(f"\n[yellow]{len(held)} change(s) held back; see above.[/yellow]")
+                raise typer.Exit(EXIT_HELD_BACK)
+
+        if not shown and not rename_plans:
+            if not held and not refused:
+                console.print("[dim]No changes to push[/dim]")
+            finish()
+            return
+
+        if shown:
+            console.print("[bold]Will be pushed:[/bold]\n")
+            _display_diff_items(shown, direction="push", moved=moved)
+            if any(isinstance(p.syncer, DashboardSyncer) and p.units for p in plans):
+                console.print(
+                    "[dim]Dashboards are saved whole: each one listed is sent as HA has it "
+                    "with only the views above replaced.[/dim]\n"
+                )
+
+        if dry_run:
+            for plan in plans:
+                if plan.actions:
+                    console.print(f"\n[bold]Would push {plan.syncer.entity_type}s:[/bold]")
+                    await plan.syncer.push(
+                        sync_deletions=sync_deletions, dry_run=True, diff_items=plan.actions
+                    )
+            finish()
+            return
+
+        # Record file states for staleness detection
+        file_states = {**_record_file_states(shown), **_rename_file_states(rename_plans)}
+
+        if not yes:
+            _confirm_or_abort("push these changes")
 
         # Check for staleness before executing push
         stale_files = _check_file_staleness(file_states)
@@ -1480,100 +2147,17 @@ def push(
 
         renamed_ok = _apply_rename_plans(rename_plans)
 
-        # Execute push with pre-computed diff_items to ensure consistency
-        if diff_items:
-            console.print()
-            asyncio.run(
-                _push(
-                    config, paths, all_items, sync_deletions, dry_run=False, diff_items=diff_items
-                )
+        errors = 0
+        for plan in plans:
+            if not plan.actions:
+                continue
+            console.print(f"\n[bold]Pushing {plan.syncer.entity_type}s...[/bold]")
+            result = await plan.syncer.push(
+                sync_deletions=sync_deletions, dry_run=False, diff_items=plan.actions
             )
-
-        if not renamed_ok:
-            raise typer.Exit(1)
-
-
-async def _plan_renames_for_paths(config: SyncConfig, paths: list[str] | None) -> list[RenamePlan]:
-    """The rename pass's plans for these paths, from the local files alone."""
-    async with HAClient(config.url, config.token) as client:
-        syncers_with_filters = await get_syncers_for_paths(client, config, paths)
-    plans: list[RenamePlan] = []
-    for syncer, file_filters in syncers_with_filters:
-        _, plan = _plan_renames(syncer, file_filters)
-        if plan:
-            plans.append(plan)
-    return plans
-
-
-async def _get_push_diff(
-    config: SyncConfig, paths: list[str] | None, all_items: bool, sync_deletions: bool
-) -> tuple[list[DiffItem], list[RenamePlan]]:
-    """Get diff items for push operation, and the rename pass's plans."""
-    items: list[DiffItem] = []
-    plans: list[RenamePlan] = []
-    async with HAClient(config.url, config.token) as client:
-        syncers_with_filters = await get_syncers_for_paths(client, config, paths)
-        for syncer, file_filters in syncers_with_filters:
-            targets, plan = _plan_renames(syncer, file_filters)
-            if plan:
-                plans.append(plan)
-
-            syncer_items = _read_items(syncer, await syncer.diff())
-
-            # Filter based on what push would actually do
-            push_items = []
-            for item in syncer_items:
-                # Include renames, adds, modifies; deletes only if sync_deletions
-                include = item.status in ("renamed", "added", "modified")
-                include = include or (item.status == "deleted" and sync_deletions)
-                if include:
-                    push_items.append(item)
-
-            if file_filters:
-                push_items = _filter_diff_items(push_items, file_filters, targets)
-            items.extend(push_items)
-    return items, plans
-
-
-async def _push(
-    config: SyncConfig,
-    paths: list[str] | None,
-    all_items: bool,
-    sync_deletions: bool,
-    dry_run: bool,
-    diff_items: list[DiffItem] | None = None,
-) -> None:
-    """Push entities to Home Assistant.
-
-    Args:
-        diff_items: Pre-computed diff items to use (skips API call if provided).
-    """
-    # Group diff_items by entity_type if provided
-    items_by_type: dict[str, list[DiffItem]] = {}
-    if diff_items:
-        for item in diff_items:
-            items_by_type.setdefault(item.entity_type, []).append(item)
-
-    async with HAClient(config.url, config.token) as client:
-        syncers_with_filters = await get_syncers_for_paths(client, config, paths)
-
-        for syncer, _file_filters in syncers_with_filters:
-            # Get pre-computed items for this syncer's entity type
-            syncer_items = items_by_type.get(syncer.entity_type) if diff_items else None
-
-            console.print(f"\n[bold]Pushing {syncer.entity_type}s...[/bold]")
-            result = await syncer.push(
-                force=all_items,
-                sync_deletions=sync_deletions,
-                dry_run=dry_run,
-                diff_items=syncer_items,
-            )
-
-            if result.has_errors:
-                console.print(f"  [yellow]Completed with {len(result.errors)} errors[/yellow]")
-            elif not result.has_changes:
-                console.print("  [dim]No changes[/dim]")
-            else:
+            _record_push(plan, result, state)
+            errors += _report_errors(result)
+            if not result.has_errors and result.has_changes:
                 total = (
                     len(result.created)
                     + len(result.updated)
@@ -1581,6 +2165,8 @@ async def _push(
                     + len(result.renamed)
                 )
                 console.print(f"  [green]Synced {total} entities[/green]")
+
+        finish(errors, renamed_ok)
 
 
 @app.command()
@@ -1638,6 +2224,9 @@ async def _diff_two_way(config: SyncConfig, paths: list[str] | None) -> None:
 
 async def _diff_three_way(config: SyncConfig, paths: list[str] | None) -> None:
     """Three-way diff: base (HEAD) vs local (disk) vs remote (HA)."""
+    state = SyncState.for_checkout(config.url)
+    results: list[ThreeWayDiffResult] = []
+
     async with HAClient(config.url, config.token) as client:
         syncers_with_filters = await get_syncers_for_paths(client, config, paths)
 
@@ -1650,7 +2239,8 @@ async def _diff_three_way(config: SyncConfig, paths: list[str] | None) -> None:
             local = syncer.get_local_entities()
             remote = await syncer.get_remote_entities()
 
-            tw_result, _merged = _compute_syncer_three_way(syncer, base, local, remote)
+            tw_result, _merged = _compute_syncer_three_way(syncer, base, local, remote, state)
+            results.append(tw_result)
 
             if file_filters:
                 targets, _ = _plan_renames(syncer, file_filters)
@@ -1660,6 +2250,7 @@ async def _diff_three_way(config: SyncConfig, paths: list[str] | None) -> None:
             all_remote.extend(tw_result.remote_only)
             all_conflicts.extend(tw_result.conflicts)
 
+        _print_refused(results)
         if not all_local and not all_remote and not all_conflicts:
             console.print("[dim]No differences[/dim]")
             return
@@ -1839,11 +2430,16 @@ def _compute_syncer_three_way(
     base: dict[str, dict[str, Any]],
     local: dict[str, dict[str, Any]],
     remote: dict[str, dict[str, Any]],
+    state: SyncState | None = None,
 ) -> tuple[ThreeWayDiffResult, dict[str, dict[str, Any]]]:
     """Compute a three-way diff for a syncer, about the entities it read (see _read_items)."""
-    result, merged = _compute_syncer_three_way_all(syncer, base, local, remote)
+    from dataclasses import replace
+
+    result, merged = _compute_syncer_three_way_all(syncer, base, local, remote, state)
+    # replace keeps what else the result carries (`refused`).
     return (
-        ThreeWayDiffResult(
+        replace(
+            result,
             local_only=_read_items(syncer, result.local_only),
             remote_only=_read_items(syncer, result.remote_only),
             conflicts=_read_items(syncer, result.conflicts),
@@ -1857,37 +2453,182 @@ def _compute_syncer_three_way_all(
     base: dict[str, dict[str, Any]],
     local: dict[str, dict[str, Any]],
     remote: dict[str, dict[str, Any]],
+    state: SyncState | None = None,
 ) -> tuple[ThreeWayDiffResult, dict[str, dict[str, Any]]]:
     """Compute a three-way diff for a syncer.
+
+    `base` is git HEAD. With `state`, an entity ha-sync has pushed or pulled
+    takes what it recorded then as its base instead (see ha_sync.state). A
+    local change that only goes back to HEAD's version is marked `reverts`.
 
     For dashboards, this delegates to per-view three-way diffing so that
     disjoint local/remote view edits auto-merge instead of conflicting. The
     returned second element is a per-dashboard "merged remote" dict (the
     reassembled config to write on pull); for non-dashboard syncers it's the
-    plain remote dict, so callers can uniformly pull from it.
+    plain remote dict, so callers can uniformly pull from it. A dashboard
+    whose views can't be told apart is left out and named in `refused`.
     """
+    from ha_sync.state import dashboard_unit_key
+    from ha_sync.sync.three_way import content_hash
+
+    recorded = state.recorded(syncer) if state else {}
+
     if isinstance(syncer, DashboardSyncer):
-        view_diff = syncer.compute_view_three_way(base, local, remote)
+        by_dir: dict[str, dict[str, Any]] = {}
+        for key, value in recorded.items():
+            dir_name, _, unit = key.partition("\x1f")
+            by_dir.setdefault(dir_name, {})[unit] = value
+        heads: dict[str, str] = {}
+        for dir_name in set(base) | set(local) | set(remote):
+            try:
+                head_units = syncer._split_into_units(base.get(dir_name), by_position=True)
+                units = (
+                    set(head_units)
+                    | set(syncer._split_into_units(local.get(dir_name), by_position=True))
+                    | set(syncer._split_into_units(remote.get(dir_name)))
+                )
+            except Exception:
+                continue  # Colliding views: left out of the diff anyway.
+            for unit in units:
+                heads[dashboard_unit_key(dir_name, unit)] = content_hash(head_units.get(unit))
+        if state is not None:
+            state.note_heads(syncer, heads)
+
+        def committed_since(dir_name: str, unit: str) -> bool:
+            key = dashboard_unit_key(dir_name, unit)
+            return state is not None and state.committed_since(syncer, key, heads.get(key, ""))
+
+        view_diff = syncer.compute_view_three_way(
+            base, local, remote, recorded=by_dir, committed_since=committed_since
+        )
         result = ThreeWayDiffResult(
             local_only=view_diff.local_only,
             remote_only=view_diff.remote_only,
             conflicts=view_diff.conflicts,
+            refused={
+                dir_name: f"views with the same identity ({keys}); give each a unique `path`"
+                for dir_name, keys in view_diff.collisions.items()
+            },
         )
         # Fall back to raw remote for any dashboard without a merged entry.
         merged = {**remote, **view_diff.merged_remote}
         return result, merged
 
+    effective = dict(base)
+    for entity_id, value in recorded.items():
+        if value is None:
+            effective.pop(entity_id, None)
+        else:
+            effective[entity_id] = value
+
     norm_fn = _get_normalize_fn(syncer)
     fp_fn = _get_file_path_fn(syncer, local, remote)
     result = compute_three_way_diff(
-        base,
+        effective,
         local,
         remote,
         syncer.entity_type,
         normalize_fn=norm_fn,
         file_path_fn=fp_fn,
     )
+
+    def norm(entity_id: str, data: dict[str, Any] | None) -> dict[str, Any] | None:
+        if data is None or norm_fn is None:
+            return data
+        return norm_fn(entity_id, data)
+
+    if state is None:
+        return result, remote
+    heads = {
+        entity_id: content_hash(norm(entity_id, base.get(entity_id)))
+        for entity_id in set(base) | set(local) | set(remote)
+    }
+    state.note_heads(syncer, heads)
+    if not recorded:
+        return result, remote
+
+    for item in result.local_only:
+        # Back at HEAD's version while HA has the recorded one, and not
+        # because of a commit since: a checkout, stash or reset after a push,
+        # which pushing would revert in HA.
+        entity_id = item.entity_id
+        if entity_id in recorded:
+            head = norm(entity_id, base.get(entity_id))
+            item.reverts = head == norm(
+                entity_id, local.get(entity_id)
+            ) and not state.committed_since(syncer, entity_id, heads[entity_id])
+
+    if state is not None:
+        # A record that says no more than HEAD does (all three agree) is done.
+        changed = {i.entity_id for i in result.all_items}
+        for entity_id in list(recorded):
+            if entity_id in changed:
+                continue
+            here = norm(entity_id, local.get(entity_id))
+            if (
+                here
+                == norm(entity_id, base.get(entity_id))
+                == norm(entity_id, remote.get(entity_id))
+            ):
+                state.forget(syncer, entity_id)
     return result, remote
+
+
+def _record_synced(
+    state: SyncState | None,
+    syncer: BaseSyncer,
+    entities: dict[str, dict[str, Any] | None],
+    result: SyncResult | None = None,
+) -> None:
+    """Record what both sides now have for these entities (None: neither).
+
+    Entities `result` reports an error for keep their old record.
+    """
+    if state is None:
+        return
+    failed = {entity_id for entity_id, _ in result.errors} if result else set()
+    for entity_id, value in entities.items():
+        if entity_id not in failed:
+            state.record(syncer, entity_id, value)
+
+
+def _record_dashboard_units(
+    state: SyncState | None,
+    syncer: DashboardSyncer,
+    dir_name: str,
+    entity: dict[str, Any] | None,
+    units: set[str],
+    by_position: bool,
+    result: SyncResult | None = None,
+) -> None:
+    """Record these units of a dashboard as `entity` has them (both sides now do)."""
+    from ha_sync.state import dashboard_unit_key
+
+    if state is None or (result and any(d == dir_name for d, _ in result.errors)):
+        return
+    split = syncer._split_into_units(entity, by_position=by_position)
+    for unit in units:
+        state.record(syncer, dashboard_unit_key(dir_name, unit), split.get(unit))
+
+
+def _dashboard_units(items: Sequence[ThreeWayDiffItem]) -> dict[str, set[str]]:
+    """Per dashboard, the units these per-view items are about."""
+    units: dict[str, set[str]] = {}
+    for item in items:
+        units.setdefault(item.entity_id, set())
+        if item.unit is not None:
+            units[item.entity_id].add(item.unit)
+    return units
+
+
+def _print_refused(results: Sequence[ThreeWayDiffResult]) -> int:
+    """Name what a diff had to leave out, and how many."""
+    refused = [(name, why) for result in results for name, why in result.refused.items()]
+    for name, why in refused:
+        console.print(f"[red]Skipped {name}:[/red] {why}")
+    if refused:
+        console.print()
+    return len(refused)
 
 
 def _filter_three_way_items(
@@ -2356,12 +3097,16 @@ async def _sync_three_way(
         console.print("[cyan]Dry run mode - showing what would be synced[/cyan]\n")
 
     console.print("[dim]Fetching remote state...[/dim]")
+    state = SyncState.for_checkout(config.url)
+    results: list[ThreeWayDiffResult] = []
 
     async with HAClient(config.url, config.token) as client:
         syncers_with_filters = await get_syncers_for_paths(client, config, paths)
 
-        # Collect three-way diffs per syncer
-        syncer_diffs: list[tuple[BaseSyncer, ThreeWayDiffResult, dict[str, dict]]] = []
+        # Collect three-way diffs per syncer: (syncer, diff, local, HA's)
+        syncer_diffs: list[
+            tuple[BaseSyncer, ThreeWayDiffResult, dict[str, dict], dict[str, dict]]
+        ] = []
         rename_plans: list[RenamePlan] = []
 
         for syncer, file_filters in syncers_with_filters:
@@ -2373,18 +3118,34 @@ async def _sync_three_way(
             local = syncer.get_local_entities()
             remote = await syncer.get_remote_entities()
 
-            tw_result, merged_remote = _compute_syncer_three_way(syncer, base, local, remote)
+            tw_result, _ = _compute_syncer_three_way(syncer, base, local, remote, state)
+            results.append(tw_result)
 
             # Apply file filters
             if file_filters:
                 tw_result = _filter_three_way_result(tw_result, file_filters, targets)
 
-            syncer_diffs.append((syncer, tw_result, merged_remote))
+            syncer_diffs.append((syncer, tw_result, local, remote))
 
         # Display preview
-        all_local = [item for _, tw, _ in syncer_diffs for item in tw.local_only]
-        all_remote = [item for _, tw, _ in syncer_diffs for item in tw.remote_only]
-        all_conflicts = [item for _, tw, _ in syncer_diffs for item in tw.conflicts]
+        refused = _print_refused(results)
+        all_local = [item for _, tw, _, _ in syncer_diffs for item in tw.local_only]
+        all_remote = [item for _, tw, _, _ in syncer_diffs for item in tw.remote_only]
+        all_conflicts = [item for _, tw, _, _ in syncer_diffs for item in tw.conflicts]
+        # Deletions only go with --sync-deletions: list them apart, not as pushed.
+        local_deletions = [
+            item
+            for syncer, tw, local, _ in syncer_diffs
+            for item in tw.local_only
+            if _is_local_deletion(syncer, item, local)
+        ]
+        if not sync_deletions:
+            all_local = [item for item in all_local if item not in local_deletions]
+        # A file back at HEAD while HA has what was last pushed: not pushed
+        # without --ours, since it would revert HA.
+        reverting = [item for item in all_local if item.reverts]
+        if not ours:
+            all_local = [item for item in all_local if not item.reverts]
 
         if rename_plans:
             console.print()
@@ -2405,6 +3166,20 @@ async def _sync_three_way(
         else:
             console.print("[dim]No local changes[/dim]")
 
+        if reverting and not ours:
+            console.print(
+                "\n[bold yellow]Back at the committed version, not what ha-sync last pushed "
+                "(not pushed):[/bold yellow]"
+            )
+            console.print(f"[dim]{REVERT_HINT}[/dim]\n")
+            for item in reverting:
+                _print_three_way_item(item, side="local", moved=moved)
+
+        if local_deletions and not sync_deletions:
+            console.print("\n[bold]Deleted locally (not pushed without --sync-deletions):[/bold]\n")
+            for item in local_deletions:
+                _print_three_way_item(item, side="local", moved=moved)
+
         if all_conflicts:
             console.print(f"\n[bold red]Conflicts ({len(all_conflicts)}):[/bold red]\n")
             for item in all_conflicts:
@@ -2415,7 +3190,17 @@ async def _sync_three_way(
                 )
 
         if not all_local and not all_remote and not all_conflicts and not rename_plans:
-            console.print("\n[dim]Everything is in sync[/dim]")
+            if refused:
+                pass  # Not in sync: something couldn't be compared (named above).
+            elif reverting and not ours:
+                console.print("\n[dim]Nothing to sync without --ours[/dim]")
+            elif local_deletions:
+                console.print("\n[dim]Nothing to sync without --sync-deletions[/dim]")
+            else:
+                console.print("\n[dim]Everything is in sync[/dim]")
+            _exit_on_failure(True, refused)
+            if reverting and not ours:
+                raise typer.Exit(EXIT_HELD_BACK)
             return
 
         # Stop if conflicts and no resolution strategy
@@ -2428,169 +3213,99 @@ async def _sync_three_way(
 
         if dry_run:
             console.print("\n[cyan]Dry run complete - no changes made[/cyan]")
+            _exit_on_failure(True, refused)
             return
 
         # Ask for confirmation
-        if not yes and not _ask_confirmation("proceed with sync"):
-            console.print("[dim]Aborted[/dim]")
-            raise typer.Exit(0)
+        if not yes:
+            _confirm_or_abort("proceed with sync")
 
         # Execute sync. Files move to their ids first, so what is pulled next
         # lands in the right file.
         renamed_ok = _apply_rename_plans(rename_plans)
+        errors = 0
 
-        for syncer, tw_result, remote in syncer_diffs:
+        for syncer, tw_result, local, remote in syncer_diffs:
             if not tw_result.has_changes:
                 continue
 
             console.print(f"\n[bold]Syncing {syncer.entity_type}s...[/bold]")
 
-            # Pull remote-only changes (additions + modifications)
-            if tw_result.remote_only:
-                remote_to_pull = {
-                    item.entity_id: remote[item.entity_id]
-                    for item in tw_result.remote_only
-                    if item.remote_status != "deleted" and item.entity_id in remote
-                }
-                remote_deletions = [
-                    item for item in tw_result.remote_only if item.remote_status == "deleted"
-                ]
+            # Remote-only changes are pulled, local-only ones pushed; a
+            # conflict goes the way --theirs / --ours says. A dashboard is
+            # done per view both ways, in one write and one push.
+            to_pull = tw_result.remote_only + (tw_result.conflicts if theirs else [])
+            to_push = [i for i in tw_result.local_only if ours or not i.reverts]
+            to_push += tw_result.conflicts if ours else []
+            if to_pull:
+                errors += await _pull_selected(syncer, to_pull, remote, state)
+            if to_push:
+                errors += await _push_selected(
+                    syncer, to_push, local, remote, state, sync_deletions
+                )
 
-                if remote_to_pull:
-                    await syncer.pull(
-                        sync_deletions=False,
-                        dry_run=False,
-                        remote=remote_to_pull,
-                        # Local-only files are listed as local changes above.
-                        report_orphans=False,
-                    )
-                if remote_deletions:
-                    _delete_local_files(syncer, remote_deletions)
-
-            # Push local-only changes
-            if tw_result.local_only:
-                if isinstance(syncer, DashboardSyncer):
-                    # Per-view items collapse to one DiffItem per dashboard; the
-                    # status must reflect whether the *dashboard* exists in HA
-                    # (an added view on an existing dashboard is still an update).
-                    push_items = _dashboard_push_items(tw_result.local_only, remote)
-                else:
-                    push_items = _three_way_to_diff_items(tw_result.local_only, direction="push")
-                if push_items:
-                    await syncer.push(
-                        sync_deletions=sync_deletions,
-                        dry_run=False,
-                        diff_items=push_items,
-                    )
-
-            # Handle conflicts
-            if tw_result.conflicts:
-                if isinstance(syncer, DashboardSyncer):
-                    await _resolve_dashboard_conflicts(
-                        syncer, tw_result.conflicts, theirs, ours, sync_deletions
-                    )
-                elif theirs:
-                    # Accept remote: pull conflicted entities (additions + modifications)
-                    remote_to_pull = {
-                        item.entity_id: remote[item.entity_id]
-                        for item in tw_result.conflicts
-                        if item.entity_id in remote and item.remote_status != "deleted"
-                    }
-                    remote_deletions = [
-                        item for item in tw_result.conflicts if item.remote_status == "deleted"
-                    ]
-                    if remote_to_pull:
-                        await syncer.pull(
-                            sync_deletions=False,
-                            dry_run=False,
-                            remote=remote_to_pull,
-                            report_orphans=False,
-                        )
-                    if remote_deletions:
-                        _delete_local_files(syncer, remote_deletions)
-                elif ours:
-                    # Keep local: push local versions
-                    push_items = _three_way_to_diff_items(tw_result.conflicts, direction="push")
-                    if push_items:
-                        await syncer.push(
-                            sync_deletions=sync_deletions,
-                            dry_run=False,
-                            diff_items=push_items,
-                        )
-
-        if not renamed_ok:
-            console.print("\n[yellow]Sync complete, but some files weren't renamed.[/yellow]")
-            raise typer.Exit(1)
+        if state is not None:
+            state.save()
+        _exit_on_failure(renamed_ok, errors + refused)
+        if reverting and not ours:
+            console.print(
+                f"\n[yellow]Sync complete, but {len(reverting)} change(s) held back; "
+                "see above.[/yellow]"
+            )
+            raise typer.Exit(EXIT_HELD_BACK)
         console.print("\n[green]Sync complete![/green]")
 
 
+def _is_local_deletion(
+    syncer: BaseSyncer, item: ThreeWayDiffItem, local: dict[str, dict[str, Any]]
+) -> bool:
+    """Whether a local change deletes something from HA (needs --sync-deletions).
+
+    A view deleted from a dashboard that is still there is a change to that
+    dashboard, pushed like any other; only a dashboard gone as a whole is a
+    deletion.
+    """
+    if item.local_status != "deleted":
+        return False
+    return not isinstance(syncer, DashboardSyncer) or item.entity_id not in local
+
+
 def _dashboard_push_items(
+    syncer: DashboardSyncer,
     items: list[ThreeWayDiffItem],
+    local: dict[str, dict[str, Any]],
     remote: dict[str, dict[str, Any]],
 ) -> list[DiffItem]:
-    """Collapse per-view dashboard diff items into one DiffItem per dashboard.
+    """Per-view local changes as one push item per dashboard.
 
-    Status is "modified" when the dashboard already exists in HA (so push
-    updates it as a unit) and "added" only for brand-new dashboards.
+    HA saves a dashboard whole, so each item carries what to send: HA's
+    dashboard with only these views replaced by the local ones, so neither a
+    view left out by a path filter nor one changed in HA is overwritten.
+    Status is "modified" when the dashboard exists in HA, "added" only for a
+    new one, and "deleted" for one gone locally altogether.
     """
-    by_dir: dict[str, DiffItem] = {}
-    for item in items:
-        dir_name = item.entity_id
-        if dir_name in by_dir:
+    from ha_sync.utils import relative_path
+
+    result: list[DiffItem] = []
+    for dir_name, keys in _dashboard_units(items).items():
+        file_path = relative_path(syncer.local_path / dir_name)
+        if dir_name not in local:
+            if dir_name in remote:
+                result.append(
+                    DiffItem(dir_name, "deleted", syncer.entity_type, file_path=file_path)
+                )
             continue
-        status = "modified" if dir_name in remote else "added"
-        by_dir[dir_name] = DiffItem(
-            entity_id=dir_name,
-            status=status,
-            entity_type=item.entity_type,
-            file_path=item.file_path,
+        result.append(
+            DiffItem(
+                entity_id=dir_name,
+                status="modified" if dir_name in remote else "added",
+                entity_type=syncer.entity_type,
+                file_path=file_path,
+                push_data=syncer.merge_views(remote.get(dir_name), local[dir_name], keys),
+                update_meta=META_UNIT in keys,
+            )
         )
-    return list(by_dir.values())
-
-
-async def _resolve_dashboard_conflicts(
-    syncer: DashboardSyncer,
-    conflicts: list[ThreeWayDiffItem],
-    theirs: bool,
-    ours: bool,
-    sync_deletions: bool,
-) -> None:
-    """Resolve per-view dashboard conflicts for --theirs / --ours.
-
-    Recomputes the per-view three-way with the chosen resolution so only the
-    conflicted views are taken from the winning side, leaving disjoint edits in
-    the same dashboard intact. The merged config is written to disk; for --ours
-    it is also pushed so the local resolution reaches HA.
-    """
-    if not (theirs or ours):
-        return
-
-    resolution = "theirs" if theirs else "ours"
-    base = syncer.get_base_entities()
-    local = syncer.get_local_entities()
-    remote = await syncer.get_remote_entities()
-
-    view_diff = syncer.compute_view_three_way(base, local, remote, conflict_resolution=resolution)
-
-    conflicted_dirs = {item.entity_id for item in conflicts}
-    merged_to_write = {
-        dir_name: data
-        for dir_name, data in view_diff.merged_remote.items()
-        if dir_name in conflicted_dirs
-    }
-
-    if merged_to_write:
-        # Write the per-view resolution to disk.
-        await syncer.pull(
-            sync_deletions=False, dry_run=False, remote=merged_to_write, report_orphans=False
-        )
-
-    if ours and conflicted_dirs:
-        # Push the (now reconciled) local dashboards back to HA.
-        push_items = [
-            DiffItem(entity_id=dir_name, status="modified") for dir_name in sorted(conflicted_dirs)
-        ]
-        await syncer.push(sync_deletions=sync_deletions, dry_run=False, diff_items=push_items)
+    return result
 
 
 def _three_way_to_diff_items(items: list[ThreeWayDiffItem], direction: str) -> list[DiffItem]:

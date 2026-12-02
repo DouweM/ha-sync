@@ -4,6 +4,8 @@ Compares Base (git HEAD), Local (disk), and Remote (HA API) states to determine
 what changed where and whether there are conflicts.
 """
 
+import hashlib
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -23,6 +25,13 @@ class ThreeWayDiffItem:
     remote: dict[str, Any] | None
     file_path: str | None = None
     has_conflict: bool = False
+    # A dashboard is diffed per view: which one (`DashboardSyncer._view_key`,
+    # or its `_meta` unit). None for every other kind of entity.
+    unit: str | None = None
+    # A local change that only puts the file back to HEAD's version while HA
+    # has what ha-sync last pushed (a checkout or stash after a push):
+    # pushing it would silently revert HA, so push holds it unless --ours.
+    reverts: bool = False
 
 
 @dataclass
@@ -32,6 +41,8 @@ class ThreeWayDiffResult:
     local_only: list[ThreeWayDiffItem] = field(default_factory=list)
     remote_only: list[ThreeWayDiffItem] = field(default_factory=list)
     conflicts: list[ThreeWayDiffItem] = field(default_factory=list)
+    # Entities left out of the comparison, and why (shown, never acted on).
+    refused: dict[str, str] = field(default_factory=dict)
 
     @property
     def has_changes(self) -> bool:
@@ -152,6 +163,12 @@ def compute_three_way_diff(
             )
 
     return result
+
+
+def content_hash(data: Any) -> str:
+    """A short fingerprint of (normalised) content; None has one too."""
+    encoded = json.dumps(data, sort_keys=True, default=str).encode()
+    return hashlib.sha256(encoded).hexdigest()[:16]
 
 
 def _compute_status(base: dict[str, Any] | None, current: dict[str, Any] | None) -> str | None:

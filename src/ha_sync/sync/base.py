@@ -68,6 +68,13 @@ class DiffItem:
     remote: dict[str, Any] | None = None
     new_id: str | None = None  # For renames
     file_path: str | None = None  # Relative file path for display
+    # What push sends instead of the local files' content: a dashboard is
+    # saved whole, so pushing some of its views sends HA's own dashboard with
+    # just those views replaced (see DashboardSyncer.merge_views).
+    push_data: dict[str, Any] | None = None
+    # A dashboard's title, icon or sidebar flags change too: push updates its
+    # entry in HA's dashboard list, which the config save leaves alone.
+    update_meta: bool = False
 
 
 def file_owners(
@@ -112,6 +119,9 @@ class BaseSyncer(ABC):
         self.config = config
         # Ids a file filter names (see limit_remote_to_files); None reads all.
         self._remote_ids: set[str] | None = None
+        # file -> ids known for it some other way (ha-sync's own record of
+        # what it last pushed from that file; see previous_ids).
+        self.recorded_ids_lookup: Callable[[Path], set[str]] | None = None
 
     def limit_remote_to_files(self, files: list[Path] | None) -> None:
         """Read only the entities these local files hold, when that can be told.
@@ -152,9 +162,15 @@ class BaseSyncer(ABC):
     def previous_ids(self, path: Path) -> set[str]:
         """Ids a local file stood for before it was edited, so a filtered read includes them.
 
-        This is the file's version at git HEAD. Extend it (override, calling
-        super) to add ids known some other way, such as recorded state.
+        This is the file's version at git HEAD, plus the ids ha-sync recorded
+        for the file when it last synced it (recorded_ids_lookup): an `id`
+        changed and committed but never pushed is only known there.
         """
+        recorded = self.recorded_ids_lookup(path) if self.recorded_ids_lookup else set()
+        return recorded | self._head_ids(path)
+
+    def _head_ids(self, path: Path) -> set[str]:
+        """The ids the file's version at git HEAD stands for."""
         if not self._can_read_base():
             return set()
         rel = os.path.relpath(path) if path.is_absolute() else str(path)
@@ -1471,16 +1487,18 @@ class ConfigEntryBasedSyncer(BaseSyncer):
 
             # Process deletions
             if sync_deletions:
-                assert remote is not None
-
                 if force:
+                    assert remote is not None
                     items_to_delete = [full_id for full_id in remote if full_id not in local]
                 else:
+                    # Only deleted items need HA's side, and their presence made
+                    # this push fetch it (need_remote); none means none to delete.
                     items_to_delete = [
                         item.entity_id for item in diff_items if item.status == "deleted"
                     ]
 
                 for full_id in items_to_delete:
+                    assert remote is not None
                     remote_data = remote[full_id]
                     subtype = remote_data.get("subtype", full_id.split("/")[0])
                     del_entry_id: str = remote_data.get("entry_id") or full_id.split("/")[-1]
