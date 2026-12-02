@@ -35,6 +35,15 @@ from ha_sync.utils import (
     dump_yaml,
     is_git_repo,
 )
+from ha_sync.validation import (
+    Kind,
+    TemplateRef,
+    collect_templates,
+    config_entry_helper_errors,
+    find_template_visibility,
+    render_templates,
+    template_syntax_error,
+)
 
 # Configure logfire (must be after imports to ensure proper instrumentation)
 logfire.configure(service_name="ha-sync", send_to_logfire="if-token-present", console=False)
@@ -385,22 +394,20 @@ def _validate_impl(
     config = get_config()
     errors: list[tuple[str, str]] = []
     warnings: list[tuple[str, str]] = []
-    templates_to_check: list[tuple[str, str, str]] = []  # (file, path, template)
+    templates_to_check: list[TemplateRef] = []
     files_checked = 0
 
     # Resolve paths to determine what to validate
     all_specs: list[SyncerSpec] = []
-    all_file_filters: list[Path] = []
     for path in paths or [None]:
-        specs = resolve_path_to_syncers(path, config, None)
-        all_specs.extend(specs)
-        for spec in specs:
-            if spec.file_filter:
-                all_file_filters.append(spec.file_filter)
+        all_specs.extend(resolve_path_to_syncers(path, config, None))
     # Deduplicate syncer classes
     syncer_classes = {spec.syncer_class for spec in all_specs}
-    # Use file filters only if all paths had specific filters
-    file_filters = all_file_filters if all_file_filters else None
+    # A file is validated when it is, or is under, one of the paths given (each path on
+    # its own: `helpers/ automations/a.yaml` checks all helpers and that one automation)
+    path_filters = [Path(p).as_posix() for p in paths or []]
+    if "." in path_filters:
+        path_filters = []
 
     # Get changed files if diff_only mode
     changed_files: set[str] = set()
@@ -412,7 +419,12 @@ def _validate_impl(
             if item.status in ("added", "modified", "renamed") and item.file_path:
                 changed_files.add(item.file_path)
 
-    def validate_yaml_file(file_path: Path, required_fields: list[str] | None = None) -> None:
+    def validate_yaml_file(
+        file_path: Path,
+        kind: Kind,
+        required_fields: list[str] | None = None,
+        check: Callable[[dict[str, Any]], list[str]] | None = None,
+    ) -> None:
         """Validate a single YAML file."""
         nonlocal files_checked
         files_checked += 1
@@ -421,138 +433,120 @@ def _validate_impl(
 
         try:
             data = load_yaml(file_path)
-            if data is None:
-                warnings.append((rel_path, "Empty file"))
-                return
-            if not isinstance(data, dict):
-                errors.append((rel_path, "Root must be a dictionary"))
-                return
-
-            # Check required fields
-            if required_fields:
-                for field in required_fields:
-                    if field not in data:
-                        errors.append((rel_path, f"Missing required field: '{field}'"))
-
-            # Check for Jinja2 templates and validate syntax
-            collect_templates(data, rel_path)
-
         except Exception as e:
             errors.append((rel_path, f"YAML parse error: {e}"))
+            return
+        if data is None:
+            warnings.append((rel_path, "Empty file"))
+            return
+        if not isinstance(data, dict):
+            errors.append((rel_path, "Root must be a dictionary"))
+            return
 
-    def collect_templates(data: dict, rel_path: str, path: str = "") -> None:
-        """Recursively collect Jinja2 templates and do basic syntax check."""
-        for key, value in data.items():
-            current_path = f"{path}.{key}" if path else key
-            if isinstance(value, str) and ("{{" in value or "{%" in value):
-                # Basic Jinja2 syntax check
-                if value.count("{{") != value.count("}}"):
-                    errors.append((rel_path, f"Unbalanced {{{{ }}}} in {current_path}"))
-                elif value.count("{%") != value.count("%}"):
-                    errors.append((rel_path, f"Unbalanced {{% %}} in {current_path}"))
-                else:
-                    # Collect for remote validation
-                    templates_to_check.append((rel_path, current_path, value))
-            elif isinstance(value, dict):
-                collect_templates(value, rel_path, current_path)
-            elif isinstance(value, list):
-                for i, item in enumerate(value):
-                    if isinstance(item, dict):
-                        collect_templates(item, rel_path, f"{current_path}[{i}]")
-                    elif isinstance(item, str) and ("{{" in item or "{%" in item):
-                        if item.count("{{") != item.count("}}"):
-                            errors.append(
-                                (rel_path, f"Unbalanced {{{{ }}}} in {current_path}[{i}]")
-                            )
-                        elif item.count("{%") != item.count("%}"):
-                            errors.append((rel_path, f"Unbalanced {{% %}} in {current_path}[{i}]"))
-                        else:
-                            location = f"{current_path}[{i}]"
-                            templates_to_check.append((rel_path, location, item))
+        # Check required fields
+        if required_fields:
+            for field in required_fields:
+                if field not in data:
+                    errors.append((rel_path, f"Missing required field: '{field}'"))
+
+        if check:
+            errors.extend((rel_path, error) for error in check(data))
+
+        # Check template syntax locally; the ones that parse can be rendered against HA
+        for ref in collect_templates(data, rel_path, kind):
+            syntax_error = template_syntax_error(ref.template)
+            if syntax_error:
+                errors.append((ref.location, syntax_error))
+            else:
+                templates_to_check.append(ref)
+
+    def check_dashboard_view(data: dict[str, Any]) -> list[str]:
+        return [
+            f"{location}: 'condition: template' in visibility is not supported by the "
+            "frontend and blanks the whole view; use a template binary sensor and "
+            "'condition: state'"
+            for location in find_template_visibility(data)
+        ]
 
     console.print("[bold]Validating local files...[/bold]\n")
 
     def should_validate_file(file_path: Path) -> bool:
-        """Check if file matches any of the filters."""
-        if file_filters is None:
+        """Check if file is, or is under, any of the paths given."""
+        if not path_filters:
             return True
-        # Check if file path matches any filter (is under the filter path or matches it)
-        for file_filter in file_filters:
-            try:
-                file_path.relative_to(file_filter)
-                return True
-            except ValueError:
-                if str(file_path) == str(file_filter) or str(file_path).endswith(str(file_filter)):
-                    return True
-        return False
+        rel = Path(relative_path(file_path)).as_posix()
+        return any(
+            rel == f or rel.startswith(f + "/") or file_path.as_posix().endswith("/" + f)
+            for f in path_filters
+        )
 
     # Validate automations
     if AutomationSyncer in syncer_classes:
-        for yaml_file in config.automations_path.glob("*.yaml"):
+        for yaml_file in sorted(config.automations_path.glob("*.yaml")):
             if should_validate_file(yaml_file):
-                validate_yaml_file(yaml_file, required_fields=["id", "alias"])
+                validate_yaml_file(yaml_file, "automation", required_fields=["id", "alias"])
 
     # Validate scripts
     if ScriptSyncer in syncer_classes:
-        for yaml_file in config.scripts_path.glob("*.yaml"):
+        for yaml_file in sorted(config.scripts_path.glob("*.yaml")):
             if should_validate_file(yaml_file):
-                validate_yaml_file(yaml_file)
+                validate_yaml_file(yaml_file, "script")
 
     # Validate scenes
     if SceneSyncer in syncer_classes:
-        for yaml_file in config.scenes_path.glob("*.yaml"):
+        for yaml_file in sorted(config.scenes_path.glob("*.yaml")):
             if should_validate_file(yaml_file):
-                validate_yaml_file(yaml_file, required_fields=["id"])
+                validate_yaml_file(yaml_file, "scene", required_fields=["id"])
 
     # Validate dashboards
-    if DashboardSyncer in syncer_classes:
-        for dashboard_dir in config.dashboards_path.iterdir():
+    if DashboardSyncer in syncer_classes and config.dashboards_path.exists():
+        for dashboard_dir in sorted(config.dashboards_path.iterdir()):
             if dashboard_dir.is_dir():
-                for yaml_file in dashboard_dir.glob("*.yaml"):
+                for yaml_file in sorted(dashboard_dir.glob("*.yaml")):
                     if should_validate_file(yaml_file):
-                        validate_yaml_file(yaml_file)
+                        is_view = yaml_file.name != "_meta.yaml"
+                        validate_yaml_file(
+                            yaml_file,
+                            "dashboard",
+                            check=check_dashboard_view if is_view else None,
+                        )
 
     # Validate helpers (WebSocket-based)
     if HelperSyncer in syncer_classes:
-        helper_types = [
-            "input_boolean",
-            "input_number",
-            "input_select",
-            "input_text",
-            "input_datetime",
-            "input_button",
-            "timer",
-            "schedule",
-            "counter",
-        ]
-        for helper_type in helper_types:
+        for helper_type in sorted(WEBSOCKET_HELPER_TYPES):
             helper_path = config.helpers_path / helper_type
             if helper_path.exists():
-                for yaml_file in helper_path.glob("*.yaml"):
+                for yaml_file in sorted(helper_path.glob("*.yaml")):
                     if should_validate_file(yaml_file):
-                        validate_yaml_file(yaml_file, required_fields=["id", "name"])
+                        validate_yaml_file(yaml_file, "helper", required_fields=["id", "name"])
 
     # Validate template helpers (now under helpers/template/)
     if TemplateSyncer in syncer_classes:
         template_path = config.helpers_path / "template"
         if template_path.exists():
-            for subtype_dir in template_path.iterdir():
+            for subtype_dir in sorted(template_path.iterdir()):
                 if subtype_dir.is_dir():
-                    for yaml_file in subtype_dir.glob("*.yaml"):
+                    for yaml_file in sorted(subtype_dir.glob("*.yaml")):
                         if should_validate_file(yaml_file):
                             # entry_id is optional for new files (generated by HA on push)
-                            validate_yaml_file(yaml_file, required_fields=["name"])
+                            validate_yaml_file(yaml_file, "helper", required_fields=["name"])
 
     # Validate group helpers (now under helpers/group/)
     if GroupSyncer in syncer_classes:
         group_path = config.helpers_path / "group"
         if group_path.exists():
-            for subtype_dir in group_path.iterdir():
+            for subtype_dir in sorted(group_path.iterdir()):
                 if subtype_dir.is_dir():
-                    for yaml_file in subtype_dir.glob("*.yaml"):
+                    for yaml_file in sorted(subtype_dir.glob("*.yaml")):
                         if should_validate_file(yaml_file):
                             # entry_id is optional for new files (generated by HA on push)
-                            validate_yaml_file(yaml_file, required_fields=["name"])
+                            validate_yaml_file(yaml_file, "helper", required_fields=["name"])
+
+    # Validate config entry helpers (helpers/utility_meter/, helpers/tod/, ...)
+    for domain in _config_entry_domains_to_validate(paths, all_specs, config):
+        for yaml_file in sorted((config.helpers_path / domain).glob("*.yaml")):
+            if should_validate_file(yaml_file):
+                validate_yaml_file(yaml_file, "helper", check=config_entry_helper_errors)
 
     # Report local validation results
     if errors:
@@ -569,41 +563,51 @@ def _validate_impl(
 
     # Validate templates against HA if requested
     template_errors: list[tuple[str, str]] = []
+    template_warnings: list[tuple[str, str]] = []
+    templates_checked = 0
     if check_templates and templates_to_check:
         if not config.url or not config.token:
             console.print("[yellow]Skipping template validation (no HA connection)[/yellow]")
         else:
-            # Filter to only changed files if diff_only mode
-            if diff_only and changed_files:
-
-                def _file_in_changed(file_path: str) -> bool:
-                    """Check if file is in or under any changed path."""
-                    for changed in changed_files:
-                        if file_path == changed or file_path.startswith(changed + "/"):
-                            return True
-                    return False
-
-                filtered = [t for t in templates_to_check if _file_in_changed(t[0])]
-                if not filtered:
+            total = len(templates_to_check)
+            if diff_only:
+                # Only templates in files that differ from HA; nothing changed, nothing to do
+                templates_to_check = _templates_in_changed_files(templates_to_check, changed_files)
+                if not changed_files:
+                    console.print(
+                        "[dim]No changed files, so no templates to render "
+                        "(use -a to render all)[/dim]"
+                    )
+                elif not templates_to_check:
                     console.print("[dim]No templates in changed files[/dim]")
                 else:
                     console.print(
-                        f"[dim]Checking {len(filtered)} templates "
-                        f"(filtered from {len(templates_to_check)} total)[/dim]"
+                        f"[dim]Checking {len(templates_to_check)} templates "
+                        f"(filtered from {total} total)[/dim]"
                     )
-                templates_to_check = filtered
 
             if templates_to_check:
                 count = len(templates_to_check)
-                console.print(f"[dim]Validating {count} templates against HA...[/dim]")
-                template_errors = asyncio.run(_validate_templates(config, templates_to_check))
+                console.print(f"[dim]Rendering {count} templates against HA...[/dim]")
+                template_errors, template_warnings = asyncio.run(
+                    _validate_templates(config, templates_to_check)
+                )
+                templates_checked = count
+            if template_warnings:
+                console.print(
+                    "[yellow]Template warnings[/yellow] [dim](rendered with stub variables, so "
+                    "runtime failures may not happen for real)[/dim]"
+                )
+                for location, warning in template_warnings:
+                    console.print(f"  [yellow]![/yellow] {location}: {warning}")
+                console.print()
             if template_errors:
                 console.print("[red]Template errors:[/red]")
                 for location, error in template_errors:
                     console.print(f"  [red]✗[/red] {location}: {error}")
                 console.print()
-            else:
-                console.print(f"[green]✓[/green] All {len(templates_to_check)} templates valid")
+            elif templates_checked:
+                console.print(f"[green]✓[/green] No template errors in {templates_checked}")
 
     # Check HA config if requested
     if check_config and config.url and config.token:
@@ -620,42 +624,65 @@ def _validate_impl(
 
     # Summary
     total_errors = len(errors) + len(template_errors)
+    total_warnings = len(warnings) + len(template_warnings)
     console.print(f"\n[bold]Checked {files_checked} files[/bold]")
-    if templates_to_check:
-        console.print(f"[bold]Found {len(templates_to_check)} templates[/bold]")
+    if templates_checked:
+        console.print(f"[bold]Rendered {templates_checked} templates against HA[/bold]")
     if total_errors:
         console.print(f"[red]{total_errors} error(s)[/red]")
+    if total_warnings:
+        console.print(f"[yellow]{total_warnings} warning(s)[/yellow]")
+    if total_errors:
         raise typer.Exit(1)
-    elif warnings:
-        console.print(f"[yellow]{len(warnings)} warning(s)[/yellow]")
-    else:
+    if not total_warnings:
         console.print("[green]All files valid[/green]")
 
 
-async def _validate_templates(
-    config: SyncConfig, templates: list[tuple[str, str, str]]
-) -> list[tuple[str, str]]:
-    """Validate templates against Home Assistant.
+def _config_entry_domains_to_validate(
+    paths: list[str] | None, specs: list[SyncerSpec], config: SyncConfig
+) -> list[str]:
+    """Config entry helper dirs to validate.
 
-    Args:
-        config: Sync configuration
-        templates: List of (file_path, field_path, template_string)
-
-    Returns:
-        List of (location, error_message) for invalid templates
+    The domains the paths name, plus, for all of helpers/, any helpers/<domain>/ that
+    no other syncer covers (a domain ha-sync doesn't know yet still gets its YAML checked).
     """
-    errors: list[tuple[str, str]] = []
+    domains = {
+        spec.domain for spec in specs if spec.syncer_class is ConfigEntrySyncer and spec.domain
+    }
+    whole_helpers = not paths or any(p.rstrip("/") in ("", "helpers") for p in paths)
+    if whole_helpers and config.helpers_path.exists():
+        covered = WEBSOCKET_HELPER_TYPES | {"template", "group"}
+        domains |= {
+            d.name for d in config.helpers_path.iterdir() if d.is_dir() and d.name not in covered
+        }
+    return sorted(d for d in domains if (config.helpers_path / d).is_dir())
+
+
+def _templates_in_changed_files(
+    templates: list[TemplateRef], changed_files: set[str]
+) -> list[TemplateRef]:
+    """Templates in files that are, or are under, a changed path."""
+
+    def in_changed(file_path: str) -> bool:
+        return any(
+            file_path == changed or file_path.startswith(changed.rstrip("/") + "/")
+            for changed in changed_files
+        )
+
+    return [t for t in templates if in_changed(t.file)]
+
+
+async def _validate_templates(
+    config: SyncConfig, templates: list[TemplateRef]
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Render templates against Home Assistant with stub variables, in parallel.
+
+    Returns (errors, warnings) as (location, message). Errors are what HA rejects
+    whatever the variables hold (unknown filter or test, missing import); a runtime
+    failure on stub values is a warning.
+    """
     async with HAClient(config.url, config.token) as client:
-        for file_path, field_path, template in templates:
-            is_valid, result = await client.validate_template(template)
-            if not is_valid:
-                location = f"{file_path}:{field_path}"
-                # Clean up error message
-                error = result.replace("\n", " ").strip()
-                if len(error) > 100:
-                    error = error[:100] + "..."
-                errors.append((location, error))
-    return errors
+        return await render_templates(client, templates)
 
 
 async def _check_ha_config(config: SyncConfig) -> dict:
