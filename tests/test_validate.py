@@ -46,6 +46,13 @@ class TestLoadedNames:
         )
         assert loaded_names(template) == {"namespace", "states", "whoo", "trigger"}
 
+    def test_names_tested_for_definedness_are_not_counted(self) -> None:
+        template = (
+            "{% if foo is defined %}{{ foo }}{% endif %}"
+            "{{ bar if bar is not undefined else 0 }}{{ baz }}"
+        )
+        assert loaded_names(template) == {"baz"}
+
     def test_bare_name_in_condition(self) -> None:
         assert loaded_names("{% if whoo == 'Douwe' %}x{% endif %}") == {"whoo"}
 
@@ -322,6 +329,8 @@ class TestRenderErrors:
             "TypeError: timestamp_custom() takes from 1 to 5 positional arguments but 7 were given",
             "TypeError: macro() missing 1 required positional argument: 'who'",
             "TypeError: f() got an unexpected keyword argument 'x'",
+            "TypeError: macro 'f' takes not more than 1 argument(s)",
+            "TypeError: macro 'f' takes no keyword argument 'x'",
         ],
     )
     def test_genuine_errors(self, message: str) -> None:
@@ -409,6 +418,21 @@ class TestRenderTemplates:
         assert warnings == [("f.yaml:b", "UndefinedError: 'dict object' has no attribute 'y'")]
         assert ("{{ x | nosuch }}", {"x": 1}) in renderer.calls
 
+    def test_scripts_one_finding_and_called_names_are_errors(self) -> None:
+        renderer = _FakeRenderer({})
+        refs = [
+            TemplateRef("s.yaml", "a", "{{ is_stat('light.x', 'on') }}", {}, "script"),
+            TemplateRef("s.yaml", "b", "{{ passed_in.x }}", {}, "script"),
+            TemplateRef("s.yaml", "c", "{% if foo is defined %}{{ foo }}{% endif %}", {}, "script"),
+            TemplateRef("a.yaml", "d", "{% if foo is defined %}{{ foo }}{% endif %}", {}),
+        ]
+        errors, warnings = asyncio.run(render_templates(renderer, refs))
+        assert [location for location, _ in errors] == ["s.yaml:a"]
+        assert "'is_stat' undefined" in errors[0][1]
+        assert [location for location, _ in warnings] == ["s.yaml:b"]
+        # Neither finding is rendered a second time; the guarded ones are rendered
+        assert [ref for ref, _ in renderer.calls] == [refs[2].template, refs[3].template]
+
     def test_undefined_names_are_errors_except_in_scripts(self) -> None:
         renderer = _FakeRenderer({})
         refs = [
@@ -430,9 +454,9 @@ class TestRenderTemplates:
         ]
         assert "'trgger' undefined" in errors[1][1]
         assert [location for location, _ in warnings] == ["s.yaml:f"]
-        # Templates with an unknown name aren't rendered as well; the script one is
+        # Templates with an unknown name aren't rendered as well (one finding per bug)
         rendered = [template for template, _ in renderer.calls]
-        assert rendered == ["{{ states('x') }} {{ trigger.id }}", "{{ passed_in }}"]
+        assert rendered == ["{{ states('x') }} {{ trigger.id }}"]
 
     def test_renders_in_parallel_with_a_limit(self) -> None:
         renderer = _FakeRenderer({})
@@ -509,6 +533,19 @@ class TestValidateCommand:
         result = runner.invoke(app, ["validate", path])
         assert result.exit_code == 1, result.output
         assert "No files to validate at this path" in result.output
+
+    def test_existing_empty_dir_is_not_an_error(self, in_sync_dir: Path) -> None:
+        (in_sync_dir / "helpers/utility_meter").mkdir(parents=True)
+        result = runner.invoke(app, ["validate", "helpers/utility_meter/"])
+        assert result.exit_code == 0, result.output
+        assert "no files" in result.output
+
+    def test_dot_with_a_missing_path(self, in_sync_dir: Path) -> None:
+        _write(in_sync_dir / "automations/a.yaml", {"id": "a", "alias": "a"})
+        result = runner.invoke(app, ["validate", ".", "automations/nope.yaml"])
+        assert result.exit_code == 1, result.output
+        assert "automations/nope.yaml: No files to validate at this path" in result.output
+        assert "Checked 1 files" in result.output
 
     def test_no_warnings_hides_them(self, in_sync_dir: Path) -> None:
         _write(in_sync_dir / "automations/a.yaml", "")

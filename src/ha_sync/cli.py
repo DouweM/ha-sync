@@ -413,8 +413,9 @@ def _validate_impl(
     # A file is validated when it is, or is under, one of the paths given (each path on
     # its own: `helpers/ automations/a.yaml` checks all helpers and that one automation)
     path_filters = [Path(p).as_posix() for p in paths or []]
-    if "." in path_filters:
-        path_filters = []
+    # `.` (or no path) is everything; other paths given beside it are still checked
+    validate_all = not path_filters or "." in path_filters
+    path_filters = [f for f in path_filters if f != "."]
     matched_filters: set[str] = set()
 
     # Get changed files if diff_only mode
@@ -479,8 +480,6 @@ def _validate_impl(
 
     def should_validate_file(file_path: Path) -> bool:
         """Check if file is, or is under, any of the paths given."""
-        if not path_filters:
-            return True
         rel = Path(relative_path(file_path)).as_posix()
         matches = {
             f
@@ -488,7 +487,7 @@ def _validate_impl(
             if rel == f or rel.startswith(f + "/") or file_path.as_posix().endswith("/" + f)
         }
         matched_filters.update(matches)
-        return bool(matches)
+        return validate_all or bool(matches)
 
     # Validate automations
     if AutomationSyncer in syncer_classes:
@@ -559,9 +558,14 @@ def _validate_impl(
                 validate_yaml_file(yaml_file, "helper", check=config_entry_helper_errors)
 
     # A path that matched nothing is a typo, not a clean bill of health
-    for path, path_filter in zip(paths or [], path_filters, strict=False):
-        if path_filter not in matched_filters:
-            errors.append((path, "No files to validate at this path"))
+    for path_filter in path_filters:
+        if path_filter in matched_filters:
+            continue
+        if Path(path_filter).is_dir():
+            # An existing directory with nothing in it yet is fine, just empty
+            console.print(f"[dim]{path_filter}: no files[/dim]")
+        else:
+            errors.append((path_filter, "No files to validate at this path"))
 
     # Validate templates against HA if requested
     template_errors: list[tuple[str, str]] = []

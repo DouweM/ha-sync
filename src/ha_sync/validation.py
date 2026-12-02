@@ -69,10 +69,12 @@ def template_syntax_error(template: str) -> str | None:
 _JINJA_NAMES = {"loop", "caller", "varargs", "kwargs", "self", "super"}
 
 
-def loaded_names(template: str) -> set[str]:
-    """Names a template reads that it doesn't bind itself (set, for, macro, import).
+def _names(template: str) -> tuple[set[str], set[str]]:
+    """(loaded, called): names a template reads, and those of them it calls.
 
-    Scoping is not modelled: a name bound anywhere in the template counts as bound.
+    Leaves out names it binds itself (set, for, macro, import) and names it tests with
+    `is defined` / `is undefined` anywhere (it is ready for them to be missing). Scoping
+    is not modelled: a name bound or tested anywhere in the template counts everywhere.
     (`jinja2.meta.find_undeclared_variables` would compile, which fails on HA's filters.)
     """
     ast = _ENV.parse(template)
@@ -80,6 +82,9 @@ def loaded_names(template: str) -> set[str]:
     bound: set[str] = set(_JINJA_NAMES)
     for name in ast.find_all(nodes.Name):
         (loaded if name.ctx == "load" else bound).add(name.name)
+    for test in ast.find_all(nodes.Test):
+        if test.name in ("defined", "undefined") and isinstance(test.node, nodes.Name):
+            bound.add(test.node.name)
     for imp in ast.find_all(nodes.FromImport):
         for imported in imp.names:
             bound.add(imported[1] if isinstance(imported, tuple) else imported)
@@ -87,7 +92,16 @@ def loaded_names(template: str) -> set[str]:
         bound.add(imp.target)
     for macro in ast.find_all(nodes.Macro):
         bound.add(macro.name)
-    return loaded - bound
+    called = {
+        call.node.name for call in ast.find_all(nodes.Call) if isinstance(call.node, nodes.Name)
+    }
+    loaded -= bound
+    return loaded, called & loaded
+
+
+def loaded_names(template: str) -> set[str]:
+    """Names a template reads that it neither binds nor guards with `is defined`."""
+    return _names(template)[0]
 
 
 # --- Stub variables -------------------------------------------------------------------
@@ -394,6 +408,9 @@ _ARGUMENT_ERROR = re.compile(
     r"|missing \d+ required (?:positional|keyword-only) arguments?"
     r"|got an unexpected keyword argument"
     r"|got multiple values for (?:keyword )?argument"
+    # Jinja's own wording for macros
+    r"|takes not more than \d+ argument"
+    r"|takes no keyword argument"
 )
 _UNDEFINED_NAME = re.compile(r"UndefinedError: '([A-Za-z_][A-Za-z0-9_]*)' is undefined")
 
@@ -461,10 +478,6 @@ async def names_known_to_ha(client: _Renderer, names: set[str]) -> set[str] | No
     return known
 
 
-def _undefined_names(ref: TemplateRef, known: set[str]) -> list[str]:
-    return sorted(loaded_names(ref.template) - ref.variables.keys() - known)
-
-
 async def render_templates(
     client: _Renderer,
     refs: list[TemplateRef],
@@ -485,13 +498,16 @@ async def render_templates(
 
     to_render: list[TemplateRef] = []
     for ref in refs:
-        undefined = _undefined_names(ref, known)
+        loaded, called = _names(ref.template)
+        undefined = sorted(loaded - ref.variables.keys() - known)
         if not undefined:
             to_render.append(ref)
             continue
+        # One finding per bug: a template with an undefined name isn't rendered as well
         listed = ", ".join(f"'{name}'" for name in undefined)
-        if ref.kind == "script":
-            # A script's caller can pass variables it doesn't declare in `fields`
+        # A script's caller can pass variables it doesn't declare in `fields`, but
+        # not functions: a called name nobody defines is a typo there too
+        if ref.kind == "script" and not called.intersection(undefined):
             warnings.append(
                 (
                     ref.location,
@@ -499,7 +515,6 @@ async def render_templates(
                     "anything Home Assistant defines (unless the caller passes it)",
                 )
             )
-            to_render.append(ref)
         else:
             errors.append(
                 (
