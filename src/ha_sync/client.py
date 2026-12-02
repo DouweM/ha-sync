@@ -1096,20 +1096,22 @@ class HAClient:
         return response.json()
 
     @logfire.instrument("Render template")
-    async def render_template(self, template: str) -> str:
+    async def render_template(self, template: str, variables: dict[str, Any] | None = None) -> str:
         """Render a Jinja2 template using Home Assistant."""
-        response = await self.http.post(
-            "/api/template",
-            json={"template": template},
-        )
+        payload: dict[str, Any] = {"template": template}
+        if variables:
+            payload["variables"] = variables
+        response = await self.http.post("/api/template", json=payload)
         self._check_response(response)
         return response.text
 
     @logfire.instrument("Validate template")
-    async def validate_template(self, template: str) -> tuple[bool, str]:
-        """Validate a Jinja2 template."""
+    async def validate_template(
+        self, template: str, variables: dict[str, Any] | None = None
+    ) -> tuple[bool, str]:
+        """Validate a Jinja2 template, rendering it with `variables` if given."""
         try:
-            result = await self.render_template(template)
+            result = await self.render_template(template, variables)
             return True, result
         except Exception as e:
             error_msg = str(e)
