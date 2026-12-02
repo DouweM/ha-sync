@@ -995,7 +995,7 @@ def pull(
 
         if in_git:
             # Three-way pull: only writes remote-changed entities
-            asyncio.run(_pull_three_way(config, paths, sync_deletions, dry_run=dry_run, yes=yes))
+            asyncio.run(_pull_three_way(config, paths, dry_run=dry_run, yes=yes))
         else:
             # Two-way pull: local vs HA, previewed and confirmed
             asyncio.run(_pull_two_way(config, paths, sync_deletions, dry_run=dry_run, yes=yes))
@@ -1004,7 +1004,6 @@ def pull(
 async def _pull_three_way(
     config: SyncConfig,
     paths: list[str] | None,
-    sync_deletions: bool,
     dry_run: bool = False,
     yes: bool = False,
 ) -> None:
@@ -1598,19 +1597,20 @@ def push(
         bool,
         typer.Option(
             "--ours",
-            help="Also push what changed in HA since the last commit (conflicts included), "
+            help="Also push what changed in HA since it was last synced (conflicts included), "
             "overwriting HA's version with the local files",
         ),
     ] = False,
 ) -> None:
     """Push local changes to Home Assistant.
 
-    In a git repo, only what changed locally since the last commit is pushed
-    (base = HEAD, as sync and pull do): what was changed in HA since then is
-    listed and left alone (run sync to pull it, or pass --ours), so a push
-    never reverts an edit made in HA's UI. Shows a preview and asks for
+    In a git repo, only what changed locally since it was last synced is
+    pushed (the base is what ha-sync recorded then, in .git/ha-sync/, else
+    HEAD; as sync and pull do): what was changed in HA since then is listed
+    and left alone (run sync to pull it, or pass --ours), so a push never
+    reverts an edit made in HA's UI. Shows a preview and asks for
     confirmation; exactly what the preview lists is pushed. Exits 1 if
-    anything failed, 2 if not confirmed.
+    anything failed, 2 if not confirmed, 3 if something was held back.
     """
     with logfire.span(
         "ha-sync push", paths=paths, all=all_items, dry_run=dry_run, yes=yes, ours=ours
@@ -2189,7 +2189,8 @@ def diff(
 async def _diff(config: SyncConfig, paths: list[str] | None) -> None:
     """Show differences between local and remote.
 
-    Uses three-way diff when in a git repo (base=HEAD, local=disk, remote=HA).
+    Uses three-way diff when in a git repo (base=last synced or HEAD, local=disk,
+    remote=HA).
     Falls back to two-way diff (local vs remote) when not in git.
     """
     in_git = is_git_repo()
@@ -3061,9 +3062,10 @@ def sync(
         typer.Option("--ours", help="Resolve conflicts by keeping local changes"),
     ] = False,
 ) -> None:
-    """Bidirectional sync using three-way diff (base=HEAD, local=disk, remote=HA).
+    """Bidirectional sync using three-way diff (base=last synced, local=disk, remote=HA).
 
-    Computes what changed locally vs remotely since last commit:
+    Computes what changed locally vs remotely since each entity was last
+    synced (what ha-sync recorded then, in .git/ha-sync/, else HEAD):
     - Remote-only changes are pulled (written to disk)
     - Local-only changes are pushed (sent to HA)
     - Conflicts (both sides changed) are shown for resolution

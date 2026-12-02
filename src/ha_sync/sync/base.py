@@ -305,10 +305,6 @@ class SimpleEntitySyncer(BaseSyncer):
         """Normalize config through Pydantic model."""
         return self.model_class.normalize(config)
 
-    def get_display_name(self, entity_id: str, config: dict[str, Any]) -> str:
-        """Get display name for logging. Override for custom display names."""
-        return entity_id
-
     def get_filename(self, entity_id: str, config: dict[str, Any]) -> str:
         """Generate filename for entity. Override for custom filename logic."""
         return filename_from_id(entity_id)

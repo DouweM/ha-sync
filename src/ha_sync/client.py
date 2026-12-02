@@ -1264,15 +1264,6 @@ class HAClient:
         self._config_entries_cache = None
         self._entity_registry_cache = None
 
-    @logfire.instrument("Get entity registry entry: {entity_id}")
-    async def get_entity_registry_entry(self, entity_id: str) -> dict[str, Any] | None:
-        """Get a single entity registry entry by entity_id."""
-        try:
-            result = await self.send_command("config/entity_registry/get", entity_id=entity_id)
-            return result if isinstance(result, dict) else None
-        except Exception:
-            return None
-
     @logfire.instrument("Update entity registry: {entity_id}")
     async def update_entity_registry(
         self,

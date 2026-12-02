@@ -766,6 +766,44 @@ async def test_input_helper_rename_to_an_id_ha_wont_give_is_undone(
     assert (sync_config.helpers_path / "input_boolean" / "night.yaml").exists()
 
 
+@pytest.mark.asyncio
+async def test_input_helper_rename_diffs_as_one_rename(sync_config: MockSyncConfig) -> None:
+    """The new id is the rename's, not also an added helper."""
+    syncer, _client, _order = _input_rename(sync_config, created_id="night_mode")
+
+    items = await syncer.diff()
+
+    assert [(i.status, i.entity_id, i.new_id) for i in items] == [
+        ("renamed", "input_boolean/night", "input_boolean/night_mode")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_input_helper_rename_creates_once(sync_config: MockSyncConfig) -> None:
+    syncer, client, order = _input_rename(sync_config, created_id="night_mode")
+
+    result = await syncer.push(diff_items=await syncer.diff())
+
+    assert order == ["create", "delete night"]
+    assert client.create_input_boolean.await_count == 1
+    assert not result.errors
+
+
+@pytest.mark.asyncio
+async def test_input_helper_rename_listed_as_added_too_creates_once(
+    sync_config: MockSyncConfig,
+) -> None:
+    """A diff that also lists the new id as added doesn't create it a second time."""
+    syncer, client, order = _input_rename(sync_config, created_id="night_mode")
+    added = DiffItem(entity_id="input_boolean/night_mode", status="added")
+
+    result = await syncer.push(diff_items=[*_INPUT_RENAME, added])
+
+    assert order == ["create", "delete night"]
+    assert client.create_input_boolean.await_count == 1
+    assert not result.errors
+
+
 # --- review round 2 -----------------------------------------------------------
 
 

@@ -38,24 +38,6 @@ def create_template_file(
     return file_path
 
 
-class SampleTemplate:
-    """Factory for sample template helper data."""
-
-    @staticmethod
-    def create(
-        entry_id: str = "abc123",
-        name: str = "Test Sensor",
-        subtype: str = "sensor",
-        **kwargs: Any,
-    ) -> dict[str, Any]:
-        return {
-            "entry_id": entry_id,
-            "name": name,
-            "step_id": subtype,  # Remote uses step_id
-            **kwargs,
-        }
-
-
 class TestTemplateSyncerDiff:
     """Tests for TemplateSyncer.diff() method."""
 

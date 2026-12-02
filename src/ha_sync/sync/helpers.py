@@ -367,11 +367,14 @@ class HelperSyncer(BaseSyncer):
                 (full_id, local[full_id]) for full_id in local if full_id not in processed_ids
             ]
         else:
-            # Normal mode: only items from diff (added or modified)
+            # Normal mode: only items from diff (added or modified). A rename
+            # above already created its new id.
             items_to_process = [
                 (item.entity_id, local[item.entity_id])
                 for item in diff_items
-                if item.status in ("added", "modified") and item.entity_id in local
+                if item.status in ("added", "modified")
+                and item.entity_id in local
+                and item.entity_id not in processed_ids
             ]
 
         # Process creates and updates
@@ -498,8 +501,10 @@ class HelperSyncer(BaseSyncer):
             remote = await self.get_remote_entities()
         local = self.get_local_entities()
 
-        # Find renames
+        # Find renames. `local` is keyed by the id in the file (the new id),
+        # `remote` by the old one: each side skips its own below.
         renames: set[str] = set()
+        rename_targets: set[str] = set()
         for helper_type in HELPER_TYPES:
             helper_path = self._helper_path(helper_type)
             if not helper_path.exists():
@@ -514,6 +519,7 @@ class HelperSyncer(BaseSyncer):
                     new_full_id = f"{helper_type}/{content_id}"
                     if content_id != filename_id and old_full_id in remote:
                         renames.add(old_full_id)
+                        rename_targets.add(new_full_id)
                         old_file = helper_path / filename_from_id(filename_id)
                         rel_path = relative_path(old_file)
                         items.append(
@@ -528,7 +534,7 @@ class HelperSyncer(BaseSyncer):
                         )
 
         for full_id, local_data in local.items():
-            if full_id in renames:
+            if full_id in rename_targets:
                 continue
 
             helper_type = full_id.split("/")[0]
