@@ -15,7 +15,12 @@ import pytest
 
 from ha_sync.sync.config_entries import ConfigEntrySyncer
 from ha_sync.sync.groups import GroupSyncer
-from ha_sync.sync.helper_files import HelperFile, place_helper_files, primary_entity
+from ha_sync.sync.helper_files import (
+    HelperFile,
+    helper_filename,
+    place_helper_files,
+    primary_entity,
+)
 from ha_sync.sync.templates import TemplateSyncer
 from ha_sync.utils import dump_yaml, load_yaml
 
@@ -210,13 +215,13 @@ def test_rename_pass_include_limits_what_moves(
 def test_rename_pass_suffixes_a_genuine_collision(
     temp_sync_dir: Path, sync_config: MockSyncConfig
 ) -> None:
-    """switch_as_x can make light.x and fan.x in one directory: both want x.yaml."""
-    path = temp_sync_dir / "helpers" / "switch_as_x"
+    """Two entity ids with one object id (sensor.x, number.x) both want x.yaml."""
+    path = temp_sync_dir / "helpers" / "integration"
     path.mkdir(parents=True)
-    dump_yaml({"entry_id": "b", "id": "fan.x", "name": "X fan"}, path / "x_fan.yaml")
-    dump_yaml({"entry_id": "a", "id": "light.x", "name": "X"}, path / "x.yaml")
+    dump_yaml({"entry_id": "b", "id": "number.x", "name": "X number"}, path / "x_number.yaml")
+    dump_yaml({"entry_id": "a", "id": "sensor.x", "name": "X"}, path / "x.yaml")
 
-    _syncer(sync_config, "switch_as_x").rename_files_to_ids()
+    _syncer(sync_config, "integration").rename_files_to_ids()
 
     assert _files(path) == {"x.yaml": "a", "x-b.yaml": "b"}
 
@@ -410,3 +415,16 @@ def test_file_path_fn_names_a_new_remote_helper_like_pull_will(
     fp = _get_file_path_fn(template, {}, remote)
     assert fp is not None
     assert fp("sensor/e1") == "helpers/template/sensor/bar.yaml"
+
+
+def test_switch_as_x_is_named_by_display_name(tmp_path: Path) -> None:
+    """A switch_as_x entity id names the device it wraps; its name says what it is."""
+    data = {"id": "light.hall_lights_relay_switch_0", "name": "Hall Lights"}
+    assert helper_filename(data, "E1") == "hall_lights_relay_switch_0.yaml"
+    assert helper_filename(data, "E1", by_name=True) == "hall_lights.yaml"
+
+    (tmp_path / "hall_lights.yaml").write_text("entry_id: E1\n")
+    files = [HelperFile("E1", "E1", data, current="hall_lights.yaml")]
+    placements = place_helper_files(tmp_path, files, by_name=True)
+    assert [p.action for p in placements] == ["unchanged"]
+    assert (tmp_path / "hall_lights.yaml").exists()

@@ -38,7 +38,13 @@ from .base import (
     rename_config_entry_helper,
     report_placements,
 )
-from .helper_files import HelperFile, helper_filename, place_helper_files, primary_entity
+from .helper_files import (
+    NAMED_BY_DISPLAY_NAME,
+    HelperFile,
+    helper_filename,
+    place_helper_files,
+    primary_entity,
+)
 
 console = Console()
 logger = logging.getLogger(__name__)
@@ -126,6 +132,11 @@ class ConfigEntrySyncer(BaseSyncer):
     def _get_model(self) -> type[BaseEntityModel] | None:
         """Get the Pydantic model for this domain, if available."""
         return HELPER_MODELS.get(self.domain)
+
+    @property
+    def _by_name(self) -> bool:
+        """Whether this helper type's files are named by display name, not entity id."""
+        return self.domain in NAMED_BY_DISPLAY_NAME
 
     def _get_entity_domain(self) -> str | None:
         """Get the expected entity domain for this helper type."""
@@ -343,7 +354,9 @@ class ConfigEntrySyncer(BaseSyncer):
             for entry_id, data in self.get_local_entities().items()
             if include is None or include(self.local_path / data["_filename"])
         ]
-        placements = place_helper_files(self.local_path, files, dry_run=dry_run)
+        placements = place_helper_files(
+            self.local_path, files, dry_run=dry_run, by_name=self._by_name
+        )
         return [(p.old, p.new) for p in placements if p.action == "renamed" and p.old]
 
     def get_base_entities(self) -> dict[str, dict[str, Any]]:
@@ -409,11 +422,15 @@ class ConfigEntrySyncer(BaseSyncer):
                 )
             except Exception as e:
                 result.errors.append((entry_id, str(e)))
-                rel_path = relative_path(self.local_path / helper_filename(data, entry_id))
+                rel_path = relative_path(
+                    self.local_path / helper_filename(data, entry_id, self._by_name)
+                )
                 console.print(f"  [red]Error[/red] {rel_path}: {e}")
 
         try:
-            placements = place_helper_files(self.local_path, files, dry_run=dry_run)
+            placements = place_helper_files(
+                self.local_path, files, dry_run=dry_run, by_name=self._by_name
+            )
         except Exception as e:
             result.errors.extend((f.key, str(e)) for f in files)
             console.print(f"  [red]Error[/red] {relative_path(self.local_path)}: {e}")
@@ -509,7 +526,9 @@ class ConfigEntrySyncer(BaseSyncer):
             current_filename = data.get("_filename")
             # Remove _filename and id before sending to HA (id is for entity registry)
             config = {k: v for k, v in data.items() if k not in ("_filename", "id")}
-            file_path = self.local_path / (current_filename or helper_filename(data, entry_id))
+            file_path = self.local_path / (
+                current_filename or helper_filename(data, entry_id, self._by_name)
+            )
             rel_path = relative_path(file_path)
 
             # Determine if this is an update (existing in remote) or create (new)
@@ -590,6 +609,7 @@ class ConfigEntrySyncer(BaseSyncer):
                                 self._normalize(config),
                             )
                         ],
+                        by_name=self._by_name,
                     )
 
                     # Handle entity_id renaming for new entries (wait for entity to be created)
@@ -608,7 +628,10 @@ class ConfigEntrySyncer(BaseSyncer):
 
         try:
             placements = place_helper_files(
-                self.local_path, [f for f in follow if f.current], dry_run=dry_run
+                self.local_path,
+                [f for f in follow if f.current],
+                dry_run=dry_run,
+                by_name=self._by_name,
             )
             report_placements(placements, None, dry_run)
         except Exception as e:
@@ -628,7 +651,9 @@ class ConfigEntrySyncer(BaseSyncer):
                 ]
 
             for entry_id in items_to_delete:
-                file_path = self.local_path / helper_filename(remote[entry_id], entry_id)
+                file_path = self.local_path / helper_filename(
+                    remote[entry_id], entry_id, self._by_name
+                )
                 rel_path = relative_path(file_path)
                 try:
                     if dry_run:
@@ -669,7 +694,9 @@ class ConfigEntrySyncer(BaseSyncer):
         local = self.get_local_entities()
 
         for entry_id, local_data in local.items():
-            filename = local_data.get("_filename", helper_filename(local_data, entry_id))
+            filename = local_data.get(
+                "_filename", helper_filename(local_data, entry_id, self._by_name)
+            )
             file_path = self.local_path / filename
             rel_path = relative_path(file_path)
 
@@ -707,7 +734,7 @@ class ConfigEntrySyncer(BaseSyncer):
         for entry_id in remote:
             if entry_id not in local:
                 remote_data = remote[entry_id]
-                filename = helper_filename(remote_data, entry_id)
+                filename = helper_filename(remote_data, entry_id, self._by_name)
                 file_path = self.local_path / filename
                 rel_path = relative_path(file_path)
                 items.append(

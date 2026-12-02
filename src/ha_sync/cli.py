@@ -1553,7 +1553,7 @@ def _get_file_path_fn(
     from ha_sync.sync.base import ConfigEntryBasedSyncer, SimpleEntitySyncer
     from ha_sync.sync.config_entries import ConfigEntrySyncer
     from ha_sync.sync.dashboards import DashboardSyncer
-    from ha_sync.sync.helper_files import helper_filename
+    from ha_sync.sync.helper_files import NAMED_BY_DISPLAY_NAME, helper_filename
     from ha_sync.utils import filename_from_id
     from ha_sync.utils import relative_path as rel_path
 
@@ -1583,7 +1583,7 @@ def _get_file_path_fn(
             filename = syncer.get_filename(entity_id, config)
         elif isinstance(syncer, ConfigEntrySyncer):
             config = local_cfg or (remote or {}).get(entity_id) or {}
-            filename = helper_filename(config, entity_id)
+            filename = helper_filename(config, entity_id, syncer.domain in NAMED_BY_DISPLAY_NAME)
         else:
             filename = filename_from_id(entity_id)
         return rel_path(syncer.local_path / filename)

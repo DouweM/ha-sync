@@ -19,8 +19,13 @@ from typing import Any, Literal
 
 from ha_sync.utils import dump_yaml, filename_from_name, slugify
 
+# Helper types whose entity id says less than their display name: a switch_as_x
+# entity is named after the device it wraps (`light.hall_lights_relay_switch_0`,
+# `switch.mss620_8660_outlet2`), while its name is what the room calls it.
+NAMED_BY_DISPLAY_NAME = frozenset({"switch_as_x"})
 
-def helper_filename(data: Mapping[str, Any], entry_id: str) -> str:
+
+def helper_filename(data: Mapping[str, Any], entry_id: str, by_name: bool = False) -> str:
     """The file a helper wants to live in. THE naming rule; change it here.
 
     Named after the entity's object id (`sensor.douwe_where` ->
@@ -29,10 +34,11 @@ def helper_filename(data: Mapping[str, Any], entry_id: str) -> str:
     short or shared ("Douwe", or two "Grid Energy"s) still gets a file that
     says what it is, and changing the display name doesn't move the file.
     Only a helper with no entity id yet (created locally, never pushed) falls
-    back to its name.
+    back to its name. With `by_name` (the types in NAMED_BY_DISPLAY_NAME) the
+    display name always wins.
     """
     entity_id = data.get("id")
-    if isinstance(entity_id, str):
+    if isinstance(entity_id, str) and not by_name:
         object_id = slugify(entity_id.split(".", 1)[-1])
         if object_id:
             return f"{object_id}.yaml"
@@ -94,7 +100,9 @@ def _yaml_files(directory: Path) -> set[str]:
     return {p.name for p in directory.glob("*.yaml")}
 
 
-def plan_helper_files(directory: Path, files: Iterable[HelperFile]) -> dict[str, str]:
+def plan_helper_files(
+    directory: Path, files: Iterable[HelperFile], by_name: bool = False
+) -> dict[str, str]:
     """Decide the file each helper ends up in. Pure: touches nothing.
 
     Every `*.yaml` already in `directory` that isn't the current file of one of
@@ -114,13 +122,15 @@ def plan_helper_files(directory: Path, files: Iterable[HelperFile]) -> dict[str,
         targets[f.key] = name
         taken.add(name)
 
-    staying = [f for f in files if f.current and f.current == helper_filename(f.data, f.entry_id)]
+    staying = [
+        f for f in files if f.current and f.current == helper_filename(f.data, f.entry_id, by_name)
+    ]
     for f in staying:
         assert f.current is not None
         claim(f, f.current)
 
     for f in sorted((f for f in files if f.key not in targets), key=lambda f: f.entry_id):
-        wanted = helper_filename(f.data, f.entry_id)
+        wanted = helper_filename(f.data, f.entry_id, by_name)
         if wanted not in taken:
             claim(f, wanted)
             continue
@@ -136,7 +146,7 @@ def plan_helper_files(directory: Path, files: Iterable[HelperFile]) -> dict[str,
 
 
 def place_helper_files(
-    directory: Path, files: Iterable[HelperFile], dry_run: bool = False
+    directory: Path, files: Iterable[HelperFile], dry_run: bool = False, by_name: bool = False
 ) -> list[Placement]:
     """Move, write and create helper files without ever clobbering one.
 
@@ -147,7 +157,7 @@ def place_helper_files(
     rules out) raises instead of being overwritten.
     """
     files = list(files)
-    targets = plan_helper_files(directory, files)
+    targets = plan_helper_files(directory, files, by_name)
     placements: list[Placement] = []
     for f in files:
         new = directory / targets[f.key]
