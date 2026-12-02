@@ -172,22 +172,6 @@ class SampleAutomation:
             **extra,
         }
 
-    @staticmethod
-    def create_state(
-        auto_id: str = "test_automation",
-        alias: str = "Test Automation",
-        state: str = "on",
-    ) -> dict[str, Any]:
-        """Create a sample automation state (as returned by get_automations)."""
-        return {
-            "entity_id": f"automation.{auto_id}",
-            "state": state,
-            "attributes": {
-                "id": auto_id,
-                "friendly_name": alias,
-            },
-        }
-
 
 class SampleScript:
     """Factory for creating sample script data."""
@@ -205,54 +189,6 @@ class SampleScript:
             "alias": alias,
             "sequence": sequence or [{"action": "light.turn_on", "entity_id": "light.test"}],
             **extra,
-        }
-
-    @staticmethod
-    def create_state(
-        script_id: str = "test_script",
-        alias: str = "Test Script",
-        state: str = "off",
-    ) -> dict[str, Any]:
-        """Create a sample script state (as returned by get_scripts)."""
-        return {
-            "entity_id": f"script.{script_id}",
-            "state": state,
-            "attributes": {
-                "friendly_name": alias,
-            },
-        }
-
-
-class SampleScene:
-    """Factory for creating sample scene data."""
-
-    @staticmethod
-    def create(
-        scene_id: str = "test_scene",
-        name: str = "Test Scene",
-        entities: dict[str, Any] | None = None,
-        **extra: Any,
-    ) -> dict[str, Any]:
-        """Create a sample scene config."""
-        return {
-            "id": scene_id,
-            "name": name,
-            "entities": entities or {"light.test": {"state": "on"}},
-            **extra,
-        }
-
-    @staticmethod
-    def create_state(
-        scene_id: str = "test_scene",
-        name: str = "Test Scene",
-    ) -> dict[str, Any]:
-        """Create a sample scene state (as returned by get_scenes)."""
-        return {
-            "entity_id": f"scene.{scene_id}",
-            "state": "scening",
-            "attributes": {
-                "friendly_name": name,
-            },
         }
 
 
@@ -311,30 +247,6 @@ class SampleDashboard:
             }
         )
         return view
-
-
-@pytest.fixture
-def sample_automation() -> type[SampleAutomation]:
-    """Factory fixture for creating sample automations."""
-    return SampleAutomation
-
-
-@pytest.fixture
-def sample_script() -> type[SampleScript]:
-    """Factory fixture for creating sample scripts."""
-    return SampleScript
-
-
-@pytest.fixture
-def sample_scene() -> type[SampleScene]:
-    """Factory fixture for creating sample scenes."""
-    return SampleScene
-
-
-@pytest.fixture
-def sample_dashboard() -> type[SampleDashboard]:
-    """Factory fixture for creating sample dashboards."""
-    return SampleDashboard
 
 
 # --- Helper Functions ---
@@ -403,22 +315,3 @@ def create_dashboard_files(
         write_yaml_file(dashboard_dir, filename, view)
 
     return dashboard_dir
-
-
-# Export helper functions
-@pytest.fixture
-def create_test_automation():
-    """Fixture for creating automation files."""
-    return create_automation_file
-
-
-@pytest.fixture
-def create_test_script():
-    """Fixture for creating script files."""
-    return create_script_file
-
-
-@pytest.fixture
-def create_test_dashboard():
-    """Fixture for creating dashboard files."""
-    return create_dashboard_files

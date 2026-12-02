@@ -212,26 +212,27 @@ class DashboardSyncer(BaseSyncer):
             return {}
 
         result: dict[str, dict[str, Any]] = {}
-        local_path_str = str(self.local_path)
-        files = git_list_files(local_path_str)
+        files = git_list_files(str(self.local_path))
+        # git lists paths relative to the cwd, whether local_path is relative
+        # (as configured) or absolute (as in tests).
+        root = self.local_path.resolve()
 
-        # Group files by dashboard directory
+        # Group files by dashboard directory: <local_path>/<dir_name>/<file>.yaml,
+        # the files get_local_entities reads.
         dashboard_files: dict[str, list[tuple[str, str]]] = {}
         for file_path in files:
             if not file_path.endswith(".yaml"):
                 continue
-            # Extract dir_name from path: dashboards/<dir_name>/<file>.yaml
-            if file_path.startswith(local_path_str):
-                rel = file_path[len(local_path_str) + 1 :]
-            else:
-                rel = file_path
-            parts = Path(rel).parts
-            if len(parts) >= 2:
-                dir_name = parts[-2] if len(parts) == 2 else parts[0]
-                filename = parts[-1]
-                content = git_read_file(file_path)
-                if content:
-                    dashboard_files.setdefault(dir_name, []).append((filename, content))
+            try:
+                parts = Path(file_path).resolve().relative_to(root).parts
+            except ValueError:
+                continue
+            if len(parts) != 2:
+                continue
+            dir_name, filename = parts
+            content = git_read_file(file_path)
+            if content:
+                dashboard_files.setdefault(dir_name, []).append((filename, content))
 
         for dir_name, file_list in dashboard_files.items():
             meta: dict[str, Any] = {}
@@ -800,14 +801,6 @@ class DashboardSyncer(BaseSyncer):
                     old_rel = relative_path(old_file)
                     new_rel = relative_path(new_file)
                     console.print(f"  [blue]Renamed view[/blue] {old_rel} -> {new_rel}")
-
-    def _print_views(self, dashboard_dir: Path, color: str, action: str) -> None:
-        """Print view files under a dashboard (excludes _meta.yaml)."""
-        for view_file in sorted(dashboard_dir.glob("*.yaml")):
-            if view_file.name == META_FILE:
-                continue
-            rel_path = relative_path(view_file)
-            console.print(f"    [{color}]{action}[/{color}] {rel_path}")
 
     def _print_all_files(self, dashboard_dir: Path, color: str, action: str) -> None:
         """Print all files under a dashboard (including _meta.yaml)."""

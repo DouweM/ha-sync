@@ -7,7 +7,7 @@ Manage your dashboards, automations, scripts, scenes, and helpers as code. Pull 
 ## Features
 
 - **Bidirectional sync**: Pull from Home Assistant, push local changes back, or use `sync` for smart merging
-- **Git-aware three-way diff**: Uses git HEAD as base to detect local vs remote changes separately — safe to run with a dirty working tree
+- **Git-aware three-way diff**: The base is what ha-sync last synced (else git HEAD), so local and remote changes are told apart — safe to run with a dirty working tree
 - **Diff view**: See exactly what changed between local and remote before syncing
 - **Validation**: Check YAML syntax and Jinja2 templates before pushing
 - **Multiple entity types**: Dashboards, automations, scripts, scenes, and all helper types
@@ -100,7 +100,7 @@ ha-sync sync automations/ scripts/
 ```
 
 The sync command:
-- Uses three-way diff (base from git HEAD, local from disk, remote from HA)
+- Uses three-way diff (base is what ha-sync last synced, else git HEAD; local from disk; remote from HA)
 - Shows remote changes, local changes, and conflicts before doing anything
 - Pulls remote-only changes, pushes local-only changes
 - Detects conflicts when the same entity changed on both sides
@@ -144,8 +144,11 @@ dashboard is pushed per view: HA's dashboard is sent with only the listed
 views, `_meta` and view order replaced, and `_meta` changes (title, icon,
 sidebar) are applied too. A changed automation `id` is pushed as a rename.
 
-Exit codes: 1 if anything failed, 2 if not confirmed (including no terminal to
-confirm on without `--yes`), 3 if something the paths named was held back.
+Exit codes: 0 if everything asked for was pushed (or there was nothing to
+push), 1 if anything failed, 2 if not confirmed (including no terminal to
+confirm on without `--yes`), 3 if something the paths named was held back
+(changed in HA, or on both sides; `--ours` pushes it). `sync` exits 3 too
+when a local change would revert one made in HA.
 
 "Since ha-sync last synced it": after every entity it pushes or pulls,
 ha-sync records what both sides then had, in `.git/ha-sync/` (per checkout,
@@ -176,6 +179,14 @@ ha-sync validate automations/turn-on-light.yaml # Validate a specific entity
 ha-sync validate --check-templates    # Also validate Jinja2 templates against HA
 ha-sync validate --check-config   # Check HA config validity
 ```
+
+Exits 1 on any error; warnings are listed (`--no-warnings` hides them) but
+never fail. A template syntax error is always an error. With `-t` (by default
+only for changed files; `--all-templates` for all), templates are also checked
+against HA: a name nothing defines is an error (a warning in a script, whose
+caller may pass it), and so is what HA rejects whatever the values (an unknown
+filter or test, a wrong number of arguments). A failure rendering with stub
+values for `trigger`, `this`, `variables` and the like is only a warning.
 
 ### render
 
@@ -260,6 +271,30 @@ After `ha-sync init`, your directory looks like:
     └── tod/                  # Time of Day helpers
 ```
 
+## File Names
+
+Files are named after what identifies the entity, so they don't move when a
+display name changes:
+
+- Scripts and input helpers (`input_boolean`, `timer`, ...): their id.
+- Automations and scenes: their alias / name (their ids are opaque); the id is
+  inside the file.
+- Config entry helpers (template, group, utility meter, ...): their entity's
+  object id (`sensor.douwe_where` -> `douwe_where.yaml`), or the name while
+  they have no entity id yet. `switch_as_x` helpers are named after their
+  display name, since their entity id is the wrapped device's.
+
+`pull`, `sync` and `push` first move any config entry helper file that isn't
+named that way (listed in the preview, confirmed with the rest), so a checkout
+converges in one go. Changing the `id` in a file renames the entity in HA on
+push: automations, scripts and scenes are created under the new id before the old is
+deleted, and input helpers are recreated (HA derives their id from the name,
+so set a name that slugifies to the new id).
+
+Some config entry helpers have multi-step options flows (a
+`generic_thermostat`'s presets): the steps after the first are stored under
+`steps:`, keyed by step id, and pushed step by step.
+
 ## Workflow Tips
 
 ### Git Integration
@@ -293,7 +328,7 @@ The `sync` command handles the common case where you've made changes both locall
 ha-sync sync
 ```
 
-This uses three-way diff to detect what changed locally vs remotely since the last commit. Remote-only changes are pulled, local-only changes are pushed, and conflicts are shown for resolution.
+This uses three-way diff to detect what changed locally vs remotely since each entity was last synced. Remote-only changes are pulled, local-only changes are pushed, and conflicts are shown for resolution.
 
 ## Development
 

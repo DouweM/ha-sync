@@ -842,3 +842,31 @@ class TestViewFilePath:
         diff = syncer.compute_view_three_way(base, local, remote)
 
         assert {_fp_tail(i.file_path) for i in diff.local_only} == {"dashboards/test/00_a.yaml"}
+
+
+@pytest.mark.parametrize("absolute", [True, False])
+def test_base_entities_read_from_head(
+    temp_sync_dir: Path,
+    sync_config: MockSyncConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    absolute: bool,
+) -> None:
+    """HEAD's dashboards are keyed by directory, whether local_path is absolute or not."""
+    from ha_sync.config import SyncConfig
+
+    from .test_sync_convergence import _git_commit
+
+    create_dashboard_files(temp_sync_dir, dir_name="main", title="Main")
+    nested = temp_sync_dir / "dashboards" / "main" / "nested"
+    nested.mkdir()
+    write_yaml_file(nested, "x.yaml", {"title": "x"})
+    _git_commit(temp_sync_dir)
+    monkeypatch.chdir(temp_sync_dir)
+    config = sync_config if absolute else SyncConfig(ha_url="http://ha", ha_token="t")
+    syncer = DashboardSyncer(HAClient("http://ha", "t"), config)
+
+    base = syncer.get_base_entities()
+
+    assert list(base) == ["main"]
+    assert base["main"]["meta"]["title"] == "Main"
+    assert [v["path"] for v in base["main"]["config"]["views"]] == ["home"]

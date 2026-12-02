@@ -23,32 +23,6 @@ def is_git_repo() -> bool:
         return False
 
 
-# Folders managed by ha-sync
-MANAGED_FOLDERS = ["automations", "scripts", "scenes", "dashboards", "helpers"]
-
-
-def git_has_changes(paths: list[str] | None = None) -> bool:
-    """Check if there are uncommitted changes (staged or unstaged).
-
-    Args:
-        paths: Optional list of paths to check. If None, checks all paths.
-    """
-    try:
-        cmd = ["git", "status", "--porcelain"]
-        if paths:
-            cmd.append("--")
-            cmd.extend(paths)
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return bool(result.stdout.strip())
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return False
-
-
 def git_read_file(path: str) -> str | None:
     """Read a file's content from git HEAD.
 

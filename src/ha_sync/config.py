@@ -72,16 +72,6 @@ class SyncConfig(BaseSettings):
         (self.helpers_path / "template").mkdir(parents=True, exist_ok=True)
         (self.helpers_path / "group").mkdir(parents=True, exist_ok=True)
 
-    @classmethod
-    def is_configured(cls) -> bool:
-        """Check if .env exists with required config."""
-        config = cls()
-        return bool(config.ha_url and config.ha_token)
-
-
-# Alias for backward compatibility
-Settings = SyncConfig
-
 
 def get_config() -> SyncConfig:
     """Get the sync configuration."""

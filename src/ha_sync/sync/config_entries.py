@@ -121,11 +121,10 @@ class ConfigEntrySyncer(BaseSyncer):
         client: HAClient,
         config: SyncConfig,
         domain: str,
-        entity_type_override: str | None = None,
     ) -> None:
         super().__init__(client, config)
         self.domain = domain
-        self.entity_type = entity_type_override or domain
+        self.entity_type = domain
         self._entity_registry_cache: dict[str, list[dict[str, Any]]] | None = None
 
     @property
@@ -776,22 +775,3 @@ async def discover_helper_domains(client: HAClient) -> set[str]:
             found_domains.add(domain)
 
     return found_domains
-
-
-def get_config_entry_syncers(
-    client: HAClient,
-    config: SyncConfig,
-    domains: set[str] | None = None,
-) -> list[ConfigEntrySyncer]:
-    """Get ConfigEntrySyncers for the specified domains.
-
-    Args:
-        client: HA client
-        config: Sync config
-        domains: Specific domains to sync. If None, returns syncers for
-                all known helper domains.
-    """
-    if domains is None:
-        domains = CONFIG_ENTRY_HELPER_DOMAINS
-
-    return [ConfigEntrySyncer(client, config, domain) for domain in sorted(domains)]
