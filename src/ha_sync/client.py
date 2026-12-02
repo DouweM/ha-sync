@@ -82,7 +82,13 @@ class RemoteReadError(click.ClickException):
         self.failures = failures
         lines = [f"Could not read {len(failures)} {what} from Home Assistant:"]
         lines += [f"  {key}: {_describe(error)}" for key, error in failures]
-        lines.append("Stopped before changing anything. Try again; if it persists, check HA's log.")
+        # True wherever it's raised: a push that read again after pushing
+        # other kinds has changed those, but never these.
+        lines.append(
+            f"Stopped here: these {what} were not changed, and nothing after this "
+            "was done (anything reported above as done was). Try again; if it "
+            "persists, check HA's log."
+        )
         super().__init__("\n".join(lines))
 
 
@@ -871,6 +877,15 @@ class HAClient:
         flow_id = flow_data.get("flow_id")
 
         try:
+            if flow_data.get("type") != "form":
+                # An abort ("not_supported", say) or a menu: no current
+                # values to read. An empty config here would read as a helper
+                # with every option cleared.
+                what = flow_data.get("reason") or flow_data.get("step_id")
+                raise ValueError(
+                    f"Options flow for {entry_id} opened with "
+                    f"{flow_data.get('type')!r} ({what}), not a form to read"
+                )
             config: dict[str, Any] = {
                 "entry_id": entry_id,
                 # The entity type (sensor, binary_sensor, etc.) for template/group
@@ -882,8 +897,8 @@ class HAClient:
                 config["steps"] = steps
             return config
         finally:
-            # Clean up the flow (a flow that ended, e.g. aborted, is already gone)
-            if flow_id and flow_data.get("type") == "form":
+            # Clean up the flow (one that already ended just answers 404)
+            if flow_id:
                 with contextlib.suppress(Exception):
                     await self.http.delete(f"{base}/{flow_id}")
 

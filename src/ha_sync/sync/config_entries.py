@@ -249,9 +249,8 @@ class ConfigEntrySyncer(BaseSyncer):
                 config["id"] = primary.get("entity_id")
         return result
 
-    def _ids_in_file(self, path: Path) -> set[str] | None:
-        data = load_yaml(path)
-        entry_id = data.get("entry_id") if isinstance(data, dict) else None
+    def _ids_in_data(self, path: Path, data: dict[str, Any]) -> set[str] | None:
+        entry_id = data.get("entry_id")
         return {entry_id} if entry_id else None
 
     def _primary_entity(

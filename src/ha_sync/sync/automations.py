@@ -84,9 +84,8 @@ class AutomationSyncer(BaseSyncer):
         except Exception:
             return False
 
-    def _ids_in_file(self, path: Path) -> set[str] | None:
-        data = load_yaml(path)
-        auto_id = data.get("id") if isinstance(data, dict) else None
+    def _ids_in_data(self, path: Path, data: dict[str, Any]) -> set[str] | None:
+        auto_id = data.get("id")
         return {auto_id} if auto_id else None
 
     @staticmethod

@@ -35,7 +35,22 @@ from ha_sync.sync.scripts import ScriptSyncer
 from ha_sync.sync.templates import TemplateSyncer
 from ha_sync.utils import dump_yaml, load_yaml
 
+from . import test_sync_convergence as convergence
 from .conftest import MockSyncConfig
+from .test_sync_convergence import (
+    E1,
+    E2,
+    SENSOR,
+    _files,
+    _git_commit,
+    _remote_helper,
+    _template_client,
+    _write,
+)
+
+# The CLI fixtures of the convergence tests (registered as `run` and `wide_console`)
+cli_run = convergence.run
+cli_wide_console = convergence.wide_console
 
 
 @pytest.fixture(autouse=True)
@@ -749,3 +764,125 @@ async def test_input_helper_rename_to_an_id_ha_wont_give_is_undone(
     assert order == ["create", "delete night_mode_2"]
     assert result.errors and "night_mode_2" in result.errors[0][1]
     assert (sync_config.helpers_path / "input_boolean" / "night.yaml").exists()
+
+
+# --- review round 2 -----------------------------------------------------------
+
+
+def test_filtered_read_includes_the_id_the_file_had_at_head(
+    temp_sync_dir: Path, sync_config: MockSyncConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`id: a` -> `id: a2`: HA still has `a`, and must be read to see the rename."""
+    monkeypatch.chdir(temp_sync_dir)
+    path = Path("automations/a.yaml")
+    dump_yaml({"id": "a", "alias": "A"}, path)
+    _git_commit(temp_sync_dir)
+    dump_yaml({"id": "a2", "alias": "A"}, path)
+    syncer = AutomationSyncer(MagicMock(), sync_config)  # type: ignore[arg-type]
+
+    syncer.limit_remote_to_files([path])
+
+    assert syncer._remote_ids == {"a", "a2"}
+    assert syncer.previous_ids(path) == {"a"}
+
+
+def _limited_client(*remote: dict[str, Any]) -> MagicMock:
+    """_template_client, reading only the entries asked for (as HA's client does)."""
+    client = _template_client(*remote)
+    helpers = [_remote_helper(data) for data in remote]
+    client.get_template_helpers = AsyncMock(
+        side_effect=lambda entry_ids=None: [
+            dict(h) for h in helpers if entry_ids is None or h["entry_id"] in entry_ids
+        ]
+    )
+    return client
+
+
+def _swap(temp_sync_dir: Path) -> None:
+    """gaby_where.yaml holds e1 (sensor.douwe_where) and douwe_where.yaml e2: they swap."""
+    _write(temp_sync_dir, "gaby_where.yaml", E1)
+    _write(temp_sync_dir, "douwe_where.yaml", E2)
+    _git_commit(temp_sync_dir)
+
+
+def test_filtered_diff_never_reports_an_unread_helper_deleted(
+    temp_sync_dir: Path, cli_run: Any
+) -> None:
+    _swap(temp_sync_dir)
+
+    result = cli_run(_limited_client(E1, E2), "diff", str(SENSOR / "gaby_where.yaml"))
+
+    assert result.exit_code == 0, result.output
+    assert "deleted" not in result.output
+
+
+def test_filtered_pull_never_deletes_an_unread_helpers_file(
+    temp_sync_dir: Path, cli_run: Any
+) -> None:
+    _swap(temp_sync_dir)
+
+    result = cli_run(_limited_client(E1, E2), "pull", str(SENSOR / "gaby_where.yaml"), "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert sorted(_files(temp_sync_dir).values()) == ["e1", "e2"]
+
+
+def test_read_error_never_claims_nothing_was_changed() -> None:
+    message = RemoteReadError("script config(s)", [("x", _http_error(500))]).message
+    assert "these script config(s) were not changed" in message
+    assert "anything" not in message.split("\n")[0]
+
+
+@pytest.mark.asyncio
+async def test_options_flow_that_opens_with_an_abort_is_a_read_error() -> None:
+    requests: list[tuple[str, str]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.method == "POST":
+            return httpx.Response(
+                200, json={"type": "abort", "flow_id": "f1", "reason": "not_supported"}
+            )
+        return httpx.Response(404, json={"message": "gone"})
+
+    client = HAClient("http://ha.test", "token")
+    client._http_client = httpx.AsyncClient(
+        base_url="http://ha.test", transport=httpx.MockTransport(handle)
+    )
+    client._config_entries_cache = _entries("integration", "e1")
+
+    with pytest.raises(RemoteReadError) as exc:
+        await read_config_entry_helpers(client, "integration")
+    assert "not_supported" in exc.value.message
+    assert ("DELETE", "/api/config/config_entries/options/flow/f1") in requests
+
+
+@pytest.mark.asyncio
+async def test_input_helper_rename_says_when_the_stray_helper_is_left_behind(
+    sync_config: MockSyncConfig,
+) -> None:
+    syncer, client, _order = _input_rename(sync_config, created_id="night_mode_2")
+    client.delete_input_boolean = AsyncMock(side_effect=_http_error(500))
+
+    result = await syncer.push(diff_items=_INPUT_RENAME)
+
+    message = result.errors[0][1]
+    assert "left in HA and needs deleting" in message
+    assert "Nothing was changed" not in message
+
+
+def test_diff_display_hides_bookkeeping_and_key_order(capsys: pytest.CaptureFixture[str]) -> None:
+    from ha_sync.cli import _print_yaml_diff
+
+    _print_yaml_diff(
+        {"entry_id": "e", "id": "climate.t", "name": "T", "heater": "s", "_filename": "t.yaml"},
+        {"entry_id": "e", "heater": "s", "steps": {"presets": {}}, "name": "T", "id": "climate.t"},
+        "base",
+        "remote",
+    )
+
+    out = capsys.readouterr().out
+    changed = [
+        line for line in out.splitlines() if line[:1] in "+-" and line[:3] not in ("+++", "---")
+    ]
+    assert changed == ["+steps:", "+  presets: {}"]

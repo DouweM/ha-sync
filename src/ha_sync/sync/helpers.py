@@ -333,13 +333,21 @@ class HelperSyncer(BaseSyncer):
                 created = await self._create_helper(helper_type, config)
                 created_id = (created or {}).get("id")
                 if created_id != new_id:
-                    if created_id:
-                        await self._delete_helper(helper_type, created_id)
-                    raise ValueError(
+                    why = (
                         f"HA gave the new {helper_type} the id '{created_id}', not "
                         f"'{new_id}' (it derives the id from the name); set a name "
-                        f"that slugifies to '{new_id}'. Nothing was changed."
+                        f"that slugifies to '{new_id}'."
                     )
+                    if created_id:
+                        try:
+                            await self._delete_helper(helper_type, created_id)
+                        except Exception as e:
+                            raise ValueError(
+                                f"{why} Removing {helper_type}.{created_id} again failed "
+                                f"({e}): it is left in HA and needs deleting; "
+                                f"{helper_type}.{old_id} is unchanged."
+                            ) from e
+                    raise ValueError(f"{why} Nothing was changed.")
                 await self._delete_helper(helper_type, old_id)
 
                 # Rename local file

@@ -1,5 +1,6 @@
 """Base class for entity syncers."""
 
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -118,11 +119,15 @@ class BaseSyncer(ABC):
         `diff automations/door.yaml` needs one automation, not all of them.
         Applies only when every filter is an existing YAML file this syncer
         can name the remote ids of (see _ids_in_file); otherwise everything
-        is read. Entities left unread show up as missing from HA, so whatever
-        compares them must filter by the same files (the CLI does), and
-        nothing may act on their absence: pull's --sync-deletions sweep skips
-        them, and push reads everything again (push(force=True) would
-        otherwise create every unread one anew).
+        is read. A file's earlier ids are read too (see previous_ids): with
+        `id: a` changed to `id: a2`, HA still has `a`, and a rename is only
+        seen as one if `a` was read.
+
+        Entities left unread show up as missing from HA, so nothing may act
+        on their absence: the CLI drops every item whose id wasn't read (see
+        was_read), pull's --sync-deletions sweep skips them, and push reads
+        everything again (push(force=True) would otherwise create every
+        unread one anew).
         """
         self._remote_ids = None
         if not files:
@@ -132,16 +137,48 @@ class BaseSyncer(ABC):
             found = self._ids_in_file(path) if path.suffix == ".yaml" and path.is_file() else None
             if not found:
                 return
-            ids |= found
+            ids |= found | self.previous_ids(path)
         self._remote_ids = ids
 
-    def _ids_in_file(self, path: Path) -> set[str] | None:
-        """The remote ids a local file stands for; None if this syncer can't tell."""
+    def _ids_in_data(self, path: Path, data: dict[str, Any]) -> set[str] | None:
+        """The remote ids a file's content stands for; None if this syncer can't tell."""
         return None
+
+    def _ids_in_file(self, path: Path) -> set[str] | None:
+        """The remote ids a local file stands for now (see _ids_in_data)."""
+        data = load_yaml(path)
+        return self._ids_in_data(path, data) if isinstance(data, dict) else None
+
+    def previous_ids(self, path: Path) -> set[str]:
+        """Ids a local file stood for before it was edited, so a filtered read includes them.
+
+        This is the file's version at git HEAD. Extend it (override, calling
+        super) to add ids known some other way, such as recorded state.
+        """
+        if not self._can_read_base():
+            return set()
+        rel = os.path.relpath(path) if path.is_absolute() else str(path)
+        content = git_read_file(rel)
+        if not content:
+            return set()
+        try:
+            data = yaml.safe_load(content)
+        except yaml.YAMLError:
+            return set()
+        return (self._ids_in_data(path, data) or set()) if isinstance(data, dict) else set()
 
     def _was_read(self, remote_id: str) -> bool:
         """Whether get_remote_entities read this id (see limit_remote_to_files)."""
         return self._remote_ids is None or remote_id in self._remote_ids
+
+    def was_read(self, key: str) -> bool:
+        """Whether the entity a diff item or local/remote key names was read from HA.
+
+        An entity that wasn't (see limit_remote_to_files) is missing from
+        the remote side without being missing from HA, so nothing may be
+        decided about it: the CLI drops its diff items.
+        """
+        return self._was_read(key)
 
     async def _read_configs(
         self, ids: list[str], read: Callable[[str], Awaitable[dict[str, Any]]]
@@ -271,10 +308,7 @@ class SimpleEntitySyncer(BaseSyncer):
             return None
         return data.get("id", id_from_filename(path))
 
-    def _ids_in_file(self, path: Path) -> set[str] | None:
-        data = load_yaml(path)
-        if not isinstance(data, dict):
-            return None
+    def _ids_in_data(self, path: Path, data: dict[str, Any]) -> set[str] | None:
         # The file's own name too: a renamed file (name old, id new) is
         # compared with the old id in HA.
         return {data.get("id", id_from_filename(path)), id_from_filename(path)}
@@ -898,13 +932,12 @@ class ConfigEntryBasedSyncer(BaseSyncer):
         """Fetch all helpers of this type from Home Assistant (or only these entries)."""
         ...
 
-    def _ids_in_file(self, path: Path) -> set[str] | None:
-        data = load_yaml(path)
-        entry_id = data.get("entry_id") if isinstance(data, dict) else None
+    def _ids_in_data(self, path: Path, data: dict[str, Any]) -> set[str] | None:
+        entry_id = data.get("entry_id")
         return {entry_id} if entry_id else None
 
-    def _was_read_key(self, key: str) -> bool:
-        """_was_read for a `subtype/entry_id` key."""
+    def was_read(self, key: str) -> bool:
+        # Keys are `subtype/entry_id`; reads are limited by entry_id.
         return self._was_read(key.split("/")[-1])
 
     @abstractmethod
@@ -1232,7 +1265,7 @@ class ConfigEntryBasedSyncer(BaseSyncer):
             # Delete local files that don't exist in remote
             if sync_deletions:
                 for full_id, local_data in local.items():
-                    if full_id not in remote and self._was_read_key(full_id):
+                    if full_id not in remote and self.was_read(full_id):
                         subtype = local_data["subtype"]
                         filename = local_data.get("_filename")
                         if filename:
@@ -1247,7 +1280,7 @@ class ConfigEntryBasedSyncer(BaseSyncer):
                                 result.deleted.append(full_id)
             else:
                 # Warn about local files without remote counterpart
-                orphaned = [fid for fid in local if fid not in remote and self._was_read_key(fid)]
+                orphaned = [fid for fid in local if fid not in remote and self.was_read(fid)]
                 if orphaned and report_orphans:
                     console.print(
                         f"  [dim]{len(orphaned)} local file(s) not in HA "
