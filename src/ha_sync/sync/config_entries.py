@@ -317,9 +317,26 @@ class ConfigEntrySyncer(BaseSyncer):
 
         return result
 
-    def _get_filename(self, name: str, entry_id: str, existing_filenames: set[str]) -> str:
+    @staticmethod
+    def _filename(data: dict[str, Any], entry_id: str) -> str:
+        """The helper's file: its entity id, like every other synced object.
+
+        Named after the entity's object id (`sensor.douwe_where` ->
+        `douwe_where.yaml`) whenever the config carries one, so a helper whose
+        display name is short or shared ("Douwe", or two "Grid Energy"s) still
+        gets a file that says what it is, and changing the display name doesn't
+        move the file. Only a helper with no entity id yet falls back to its name.
+        """
+        entity_id = data.get("id")
+        if isinstance(entity_id, str) and "." in entity_id:
+            return f"{entity_id.split('.', 1)[1]}.yaml"
+        return filename_from_name(data.get("name", entry_id), entry_id)
+
+    def _get_filename(
+        self, data: dict[str, Any], entry_id: str, existing_filenames: set[str]
+    ) -> str:
         """Get a unique filename for a helper, handling collisions."""
-        filename = filename_from_name(name, entry_id)
+        filename = self._filename(data, entry_id)
         if filename not in existing_filenames:
             return filename
 
@@ -371,7 +388,6 @@ class ConfigEntrySyncer(BaseSyncer):
         used_filenames: set[str] = set()
 
         for entry_id, data in remote.items():
-            name = data.get("name", entry_id)
             config = dict(data)
 
             if "entry_id" not in config:
@@ -384,7 +400,7 @@ class ConfigEntrySyncer(BaseSyncer):
                     # Existing entry - check if name changed (needs rename)
                     local_data = local[entry_id]
                     current_filename = local_data.get("_filename")
-                    expected_filename = self._get_filename(name, entry_id, used_filenames)
+                    expected_filename = self._get_filename(data, entry_id, used_filenames)
                     used_filenames.add(expected_filename)
 
                     # Remove _filename from comparison
@@ -417,7 +433,7 @@ class ConfigEntrySyncer(BaseSyncer):
                         result.updated.append(entry_id)
                 else:
                     # New entry
-                    filename = self._get_filename(name, entry_id, used_filenames)
+                    filename = self._get_filename(data, entry_id, used_filenames)
                     used_filenames.add(filename)
                     file_path = self.local_path / filename
                     rel_path = relative_path(file_path)
@@ -430,7 +446,7 @@ class ConfigEntrySyncer(BaseSyncer):
 
             except Exception as e:
                 result.errors.append((entry_id, str(e)))
-                file_path = self.local_path / self._get_filename(name, entry_id, set())
+                file_path = self.local_path / self._get_filename(data, entry_id, set())
                 rel_path = relative_path(file_path)
                 console.print(f"  [red]Error[/red] {rel_path}: {e}")
 
@@ -519,7 +535,7 @@ class ConfigEntrySyncer(BaseSyncer):
             current_filename = data.get("_filename")
             # Remove _filename and id before sending to HA (id is for entity registry)
             config = {k: v for k, v in data.items() if k not in ("_filename", "id")}
-            file_path = self.local_path / (current_filename or filename_from_name(name, entry_id))
+            file_path = self.local_path / (current_filename or self._filename(data, entry_id))
             rel_path = relative_path(file_path)
 
             # Determine if this is an update (existing in remote) or create (new)
@@ -584,7 +600,7 @@ class ConfigEntrySyncer(BaseSyncer):
                     config["entry_id"] = new_entry_id
                     if local_id:
                         config["id"] = local_id
-                    new_filename = filename_from_name(name, new_entry_id)
+                    new_filename = self._filename({"id": local_id, "name": name}, new_entry_id)
                     new_file_path = self.local_path / new_filename
 
                     dump_yaml(self._normalize(config), new_file_path)
@@ -624,7 +640,7 @@ class ConfigEntrySyncer(BaseSyncer):
 
             for entry_id in items_to_delete:
                 name = remote[entry_id].get("name", entry_id)
-                file_path = self.local_path / filename_from_name(name, entry_id)
+                file_path = self.local_path / self._filename(remote[entry_id], entry_id)
                 rel_path = relative_path(file_path)
                 try:
                     if dry_run:
@@ -665,8 +681,7 @@ class ConfigEntrySyncer(BaseSyncer):
         local = self.get_local_entities()
 
         for entry_id, local_data in local.items():
-            name = local_data.get("name", entry_id)
-            filename = local_data.get("_filename", filename_from_name(name, entry_id))
+            filename = local_data.get("_filename", self._filename(local_data, entry_id))
             file_path = self.local_path / filename
             rel_path = relative_path(file_path)
 
@@ -704,8 +719,7 @@ class ConfigEntrySyncer(BaseSyncer):
         for entry_id in remote:
             if entry_id not in local:
                 remote_data = remote[entry_id]
-                name = remote_data.get("name", entry_id)
-                filename = filename_from_name(name, entry_id)
+                filename = self._filename(remote_data, entry_id)
                 file_path = self.local_path / filename
                 rel_path = relative_path(file_path)
                 items.append(
