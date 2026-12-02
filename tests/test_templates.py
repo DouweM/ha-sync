@@ -63,6 +63,7 @@ class TestTemplateSyncerDiff:
     def mock_client(self) -> MagicMock:
         client = MagicMock()
         client.get_template_helpers = AsyncMock(return_value=[])
+        client.get_config_entries = AsyncMock(return_value=[])
         client.get_entity_registry = AsyncMock(return_value=[])
         return client
 
@@ -118,6 +119,7 @@ class TestTemplateSyncerPush:
     def mock_client(self) -> MagicMock:
         client = MagicMock()
         client.get_template_helpers = AsyncMock(return_value=[])
+        client.get_config_entries = AsyncMock(return_value=[])
         client.get_entity_registry = AsyncMock(return_value=[])
         client.create_template_helper = AsyncMock(return_value="new_entry_id")
         client.update_template_helper = AsyncMock()
@@ -239,6 +241,7 @@ class TestTemplateSyncerIntegration:
     def mock_client(self) -> MagicMock:
         client = MagicMock()
         client.get_template_helpers = AsyncMock(return_value=[])
+        client.get_config_entries = AsyncMock(return_value=[])
         client.get_entity_registry = AsyncMock(return_value=[])
         client.create_template_helper = AsyncMock(return_value="new_entry_id")
         return client

@@ -287,6 +287,8 @@ async def get_syncers_for_paths(
         if key in syncer_has_no_filter:
             result.append((syncer, None))
         else:
+            # Files named one by one: read only what they hold from HA.
+            syncer.limit_remote_to_files(syncer_filters[key])
             result.append((syncer, syncer_filters[key]))
 
     return result

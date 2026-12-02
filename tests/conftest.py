@@ -72,6 +72,7 @@ def mock_ha_client() -> HAClient:
     # Automation methods
     client.get_automations = AsyncMock(return_value=[])
     client.get_automation_config = AsyncMock(return_value={})
+    client.get_automation_live_configs = AsyncMock(return_value={})
     client.save_automation_config = AsyncMock()
     client.delete_automation = AsyncMock()
     client.reload_automations = AsyncMock()
@@ -95,6 +96,9 @@ def mock_ha_client() -> HAClient:
     client._create_helper = AsyncMock()
     client._update_helper = AsyncMock()
     client._delete_helper = AsyncMock()
+
+    # Config entry methods
+    client.get_config_entries = AsyncMock(return_value=[])
 
     # Entity registry methods
     client.get_entity_registry = AsyncMock(return_value=[])

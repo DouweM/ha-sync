@@ -128,7 +128,7 @@ def _remote_helper(data: dict[str, Any]) -> dict[str, Any]:
 def _template_client(*remote: dict[str, Any]) -> MagicMock:
     helpers = [_remote_helper(data) for data in remote]
     client = MagicMock()
-    client.get_template_helpers = AsyncMock(side_effect=lambda: deepcopy(helpers))
+    client.get_template_helpers = AsyncMock(side_effect=lambda *_: deepcopy(helpers))
     client.get_entity_registry = AsyncMock(
         return_value=[
             {"entity_id": data["id"], "config_entry_id": data["entry_id"]} for data in remote

@@ -29,14 +29,7 @@ class ScriptSyncer(SimpleEntitySyncer):
     async def get_remote_entities(self) -> dict[str, dict[str, Any]]:
         """Get all scripts from Home Assistant."""
         script_ids = await self.client.get_scripts()
-        result: dict[str, dict[str, Any]] = {}
-
-        for script_id in script_ids:
-            config = await self.client.get_script_config(script_id)
-            if config:
-                result[script_id] = config
-
-        return result
+        return await self._read_configs(script_ids, self.client.get_script_config)
 
     async def save_remote(self, entity_id: str, config: dict[str, Any]) -> None:
         """Save script to Home Assistant."""

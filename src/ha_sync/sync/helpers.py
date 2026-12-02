@@ -20,7 +20,7 @@ from ha_sync.utils import (
     relative_path,
 )
 
-from .base import BaseSyncer, DiffItem, SyncResult
+from .base import BaseSyncer, DiffItem, SyncResult, claim_filename, file_owners
 
 console = Console()
 
@@ -163,6 +163,7 @@ class HelperSyncer(BaseSyncer):
         if remote is None:
             remote = await self.get_remote_entities()
         local = self.get_local_entities()
+        owners_by_type: dict[str, dict[str, str | None]] = {}
 
         for full_id, data in remote.items():
             helper_type = data["type"]
@@ -179,7 +180,17 @@ class HelperSyncer(BaseSyncer):
             model_class = HELPER_MODELS.get(helper_type)
             ordered = model_class.normalize(config) if model_class else config
 
-            file_path = self._helper_path(helper_type) / filename_from_id(helper_id)
+            filename = filename_from_id(helper_id)
+            if full_id not in local:
+                # A file of this name holding another id (a rename not pushed
+                # yet) is not overwritten (see claim_filename).
+                if helper_type not in owners_by_type:
+                    owners_by_type[helper_type] = file_owners(
+                        self._helper_path(helper_type),
+                        lambda path, d: d.get("id", id_from_filename(path)) if d else None,
+                    )
+                filename = claim_filename(owners_by_type[helper_type], filename, helper_id)
+            file_path = self._helper_path(helper_type) / filename
 
             rel_path = relative_path(file_path)
 
@@ -310,9 +321,26 @@ class HelperSyncer(BaseSyncer):
                 if not config:
                     continue
 
-                # Delete old and create new
+                # A storage helper's id can't change: renaming one is creating
+                # its replacement and deleting it. Create first, so a failed
+                # create loses nothing. HA derives the new id from the name
+                # (slugified, with _2 added while the old one still holds it),
+                # so if that isn't the id asked for, take the new one back
+                # out rather than end up with a helper under an id nobody
+                # chose. (Renaming the entity in the entity registry instead
+                # would keep its area, labels and aliases, but not change this
+                # id, which is what ha-sync matches the file by.)
+                created = await self._create_helper(helper_type, config)
+                created_id = (created or {}).get("id")
+                if created_id != new_id:
+                    if created_id:
+                        await self._delete_helper(helper_type, created_id)
+                    raise ValueError(
+                        f"HA gave the new {helper_type} the id '{created_id}', not "
+                        f"'{new_id}' (it derives the id from the name); set a name "
+                        f"that slugifies to '{new_id}'. Nothing was changed."
+                    )
                 await self._delete_helper(helper_type, old_id)
-                await self._create_helper(helper_type, config)
 
                 # Rename local file
                 old_file.rename(new_file)

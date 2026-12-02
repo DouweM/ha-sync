@@ -38,9 +38,9 @@ class GroupSyncer(ConfigEntryBasedSyncer):
         """Get the display name for this helper type."""
         return "group"
 
-    async def _get_remote_helpers(self) -> list[dict[str, Any]]:
+    async def _get_remote_helpers(self, entry_ids: set[str] | None = None) -> list[dict[str, Any]]:
         """Fetch all group helpers from Home Assistant."""
-        return await self.client.get_group_helpers()
+        return await self.client.get_group_helpers(entry_ids)
 
     async def _create_helper(self, subtype: str, config: dict[str, Any]) -> str:
         """Create a group helper in HA. Returns the new entry_id."""

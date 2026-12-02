@@ -1,11 +1,34 @@
 """Home Assistant WebSocket and HTTP client."""
 
+import asyncio
 import contextlib
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
 import aiohttp
+import click
 import httpx
 import logfire
+from rich.console import Console
+
+console = Console()
+
+# How many reads run at once. HA answers each REST read in tens of
+# milliseconds, so a sync spends its time waiting; a handful in flight cuts a
+# full diff several-fold without leaning on HA.
+READ_CONCURRENCY = 8
+
+# Pauses between attempts at a read that failed in a way worth retrying (a
+# dropped connection, a timeout, a 502/503/504 from a proxy or a restarting HA).
+RETRY_DELAYS: tuple[float, ...] = (0.5, 1.5)
+TRANSIENT_STATUS = {502, 503, 504}
+
+# Most steps an options flow is followed through, reading or writing.
+MAX_FLOW_STEPS = 10
+
+# WebSocket commands that change something (by suffix), after which cached
+# config entries and entity registry are re-read. Services count too (reloads).
+WRITE_COMMANDS = ("/create", "/update", "/delete", "/save", "/remove")
 
 
 class AuthenticationFailed(Exception):
@@ -26,6 +49,7 @@ __all__ = [
     "HAAPIError",
     "HAClient",
     "NotConnected",
+    "RemoteReadError",
 ]
 
 
@@ -44,6 +68,172 @@ class HAAPIError(Exception):
         super().__init__(self.ha_message)
 
 
+class RemoteReadError(click.ClickException):
+    """Reading something from Home Assistant failed, so the remote side is incomplete.
+
+    Acting on a partial remote is what makes a read failure dangerous: an entry
+    that could not be read looks deleted in HA (so a three-way pull deletes the
+    local file) or looks new locally (so a push creates a duplicate). Raising
+    this stops the command instead. It is a ClickException, so the CLI prints
+    the message and exits non-zero without a traceback.
+    """
+
+    def __init__(self, what: str, failures: list[tuple[str, BaseException]]) -> None:
+        self.failures = failures
+        lines = [f"Could not read {len(failures)} {what} from Home Assistant:"]
+        lines += [f"  {key}: {_describe(error)}" for key, error in failures]
+        lines.append("Stopped before changing anything. Try again; if it persists, check HA's log.")
+        super().__init__("\n".join(lines))
+
+
+def _describe(error: BaseException) -> str:
+    text = str(error) or type(error).__name__
+    if isinstance(error, HAAPIError):
+        return f"HTTP {error.status_code}: {text}"
+    return text
+
+
+def is_transient(error: BaseException) -> bool:
+    """Whether a failed request is worth retrying."""
+    if isinstance(error, httpx.TransportError | ConnectionFailed):
+        return True
+    return isinstance(error, HAAPIError) and error.status_code in TRANSIENT_STATUS
+
+
+async def with_retry[T](read: Callable[[], Awaitable[T]]) -> T:
+    """Run a read, retrying briefly when it fails transiently (see is_transient)."""
+    for delay in RETRY_DELAYS:
+        try:
+            return await read()
+        except Exception as e:
+            if not is_transient(e):
+                raise
+            logfire.warning("Transient read failure, retrying: {error}", error=str(e))
+        await asyncio.sleep(delay)
+    return await read()
+
+
+async def gather_limited[T, R](
+    fn: Callable[[T], Awaitable[R]],
+    items: Iterable[T],
+    limit: int = READ_CONCURRENCY,
+) -> list[R | BaseException]:
+    """Run fn over items, at most `limit` at a time, results in item order.
+
+    Failures are returned in place of results (like gather's
+    return_exceptions), so the caller can report all of them at once.
+    """
+    semaphore = asyncio.Semaphore(limit)
+
+    async def one(item: T) -> R:
+        async with semaphore:
+            return await fn(item)
+
+    return list(await asyncio.gather(*(one(item) for item in items), return_exceptions=True))
+
+
+async def read_all[K, R](
+    what: str, read: Callable[[K], Awaitable[R]], keys: Iterable[K]
+) -> list[tuple[K, R]]:
+    """Read every key concurrently, with retries; RemoteReadError if any failed.
+
+    Args:
+        what: What is being read, for the error ("automation config(s)").
+    """
+    keys = list(keys)
+    results = await gather_limited(lambda key: with_retry(lambda: read(key)), keys)
+    failures: list[tuple[str, BaseException]] = []
+    found: list[tuple[K, R]] = []
+    for key, value in zip(keys, results, strict=True):
+        if isinstance(value, BaseException):
+            if not isinstance(value, Exception):
+                raise value  # KeyboardInterrupt, cancellation: not a read failure
+            failures.append((str(key), value))
+        else:
+            found.append((key, value))
+    if failures:
+        raise RemoteReadError(what, failures)
+    return found
+
+
+def schema_values(schema: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """The current value of every field in a flow step's data_schema, flattened.
+
+    An options flow shows the entry's current options as each field's
+    suggested_value. Fields inside a section (type "expandable") are flattened
+    into the same dict, which is how ha-sync has always stored them.
+    """
+    values: dict[str, Any] = {}
+    for field in schema or []:
+        name = field.get("name")
+        if name and "description" in field:
+            suggested = (field.get("description") or {}).get("suggested_value")
+            if suggested is not None:
+                values[name] = suggested
+        if field.get("type") == "expandable":
+            values.update(schema_values(field.get("schema")))
+    return values
+
+
+def shape_for_schema(schema: list[dict[str, Any]] | None, values: dict[str, Any]) -> dict[str, Any]:
+    """Pick a step's own fields out of flat values, nesting section fields as HA expects."""
+    data: dict[str, Any] = {}
+    for field in schema or []:
+        name = field.get("name")
+        if not name:
+            continue
+        if field.get("type") == "expandable":
+            section = shape_for_schema(field.get("schema"), values)
+            if section:
+                data[name] = section
+        elif name in values:
+            data[name] = values[name]
+    return data
+
+
+async def read_config_entry_helpers(
+    client: "HAClient", domain: str, entry_ids: set[str] | None = None
+) -> list[dict[str, Any]]:
+    """Read the options of every config entry of a helper domain.
+
+    Each entry is read through its options flow (see get_config_entry_options),
+    concurrently, with transient failures retried. An entry that still fails
+    raises RemoteReadError rather than being left out: a helper missing from
+    the result reads as deleted in HA, or as new locally.
+
+    Entries HA says have no options flow (`supports_options: false`) can never
+    be read this way; they are left out with a warning.
+
+    Args:
+        entry_ids: Only read these entries (None reads them all).
+    """
+    entries = await client.get_config_entries(domain)
+    if entry_ids is not None:
+        entries = [e for e in entries if e.get("entry_id") in entry_ids]
+
+    readable: list[dict[str, Any]] = []
+    for entry in entries:
+        if entry.get("supports_options") is False:
+            logfire.warning(
+                "Config entry {entry_id} ({domain}) has no options flow; skipped",
+                entry_id=entry.get("entry_id"),
+                domain=domain,
+            )
+            console.print(
+                f"  [yellow]Warning:[/yellow] {domain} entry '{entry.get('title')}' "
+                f"({entry.get('entry_id')}) has no options flow to read it through; skipped"
+            )
+            continue
+        readable.append(entry)
+
+    async def read(entry_id: str) -> dict[str, Any]:
+        return await client.get_config_entry_options(entry_id)
+
+    titles = {e["entry_id"]: e.get("title", "") for e in readable}
+    results = await read_all(f"{domain} helper(s)", read, list(titles))
+    return [{**config, "name": titles[entry_id]} for entry_id, config in results]
+
+
 class HAClient:
     """Home Assistant client with WebSocket and HTTP support."""
 
@@ -59,6 +249,9 @@ class HAClient:
         self._config_entries_cache: list[dict[str, Any]] | None = None
         # Cache for entity registry (avoids fetching /api/states for discovery)
         self._entity_registry_cache: list[dict[str, Any]] | None = None
+        # One WebSocket command at a time: each waits for its reply by reading
+        # the socket, so two in flight would read (and drop) each other's.
+        self._ws_lock = asyncio.Lock()
 
     @logfire.instrument("Connecting to Home Assistant")
     async def connect(self) -> None:
@@ -135,19 +328,30 @@ class HAClient:
         with logfire.span(
             "WebSocket: {command_type}", command_type=command_type, request=kwargs
         ) as span:
-            try:
-                return await self._send_command_once(command_type, kwargs, span)
-            except ConnectionFailed:
-                # The connection can idle out (or HA can close it) while other
-                # syncers do slow HTTP work between commands. Reconnect and
-                # retry once instead of failing the whole operation.
-                logfire.warning(
-                    "WebSocket connection lost; reconnecting and retrying {command_type}",
-                    command_type=command_type,
-                )
-                await self._cleanup_ws()
-                await self.connect()
-                return await self._send_command_once(command_type, kwargs, span)
+            async with self._ws_lock:
+                try:
+                    return await self._send_command_with_reconnect(command_type, kwargs, span)
+                finally:
+                    if command_type == "call_service" or command_type.endswith(WRITE_COMMANDS):
+                        self._wrote()
+
+    async def _send_command_with_reconnect(
+        self, command_type: str, kwargs: dict[str, Any], span: Any
+    ) -> Any:
+        """Send a command, reconnecting and retrying once if the socket was closed."""
+        try:
+            return await self._send_command_once(command_type, kwargs, span)
+        except ConnectionFailed:
+            # The connection can idle out (or HA can close it) while other
+            # syncers do slow HTTP work between commands. Reconnect and
+            # retry once instead of failing the whole operation.
+            logfire.warning(
+                "WebSocket connection lost; reconnecting and retrying {command_type}",
+                command_type=command_type,
+            )
+            await self._cleanup_ws()
+            await self.connect()
+            return await self._send_command_once(command_type, kwargs, span)
 
     async def _send_command_once(self, command_type: str, kwargs: dict[str, Any], span: Any) -> Any:
         """Send a command on the current connection and wait for its response.
@@ -302,6 +506,42 @@ class HAClient:
         self._check_response(response)
         return response.json()
 
+    @logfire.instrument("Get loaded automation configs")
+    async def get_automation_live_configs(
+        self, automation_ids: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        """The configs these automations are running with, by id, over the WebSocket.
+
+        `automation/config` answers from memory in well under a millisecond,
+        where the REST config endpoint re-reads automations.yaml for every
+        automation (100-200 ms each, and HA hardly runs them in parallel). It
+        is not quite the same question: it also answers for automations
+        defined elsewhere in YAML, which the REST endpoint 404s, and after an
+        edit to the file that hasn't been reloaded it gives the old config.
+        See AutomationSyncer.get_remote_entities for how it's used.
+
+        An automation it can't answer for (not loaded) is left out.
+        """
+        entities = await self.get_entity_registry_cached()
+        entity_ids = {
+            e["unique_id"]: e["entity_id"]
+            for e in entities
+            if e.get("entity_id", "").startswith("automation.")
+        }
+        result: dict[str, dict[str, Any]] = {}
+        for automation_id in automation_ids:
+            entity_id = entity_ids.get(automation_id)
+            if not entity_id:
+                continue
+            try:
+                response = await self.send_command("automation/config", entity_id=entity_id)
+            except Exception:
+                continue  # left to the REST read
+            config = response.get("config") if isinstance(response, dict) else None
+            if isinstance(config, dict):
+                result[automation_id] = config
+        return result
+
     @logfire.instrument("Save automation config: {automation_id}")
     async def save_automation_config(self, automation_id: str, config: dict[str, Any]) -> None:
         """Save automation configuration."""
@@ -309,12 +549,14 @@ class HAClient:
             f"/api/config/automation/config/{automation_id}",
             json=config,
         )
+        self._wrote()
         self._check_response(response)
 
     @logfire.instrument("Delete automation: {automation_id}")
     async def delete_automation(self, automation_id: str) -> None:
         """Delete an automation."""
         response = await self.http.delete(f"/api/config/automation/config/{automation_id}")
+        self._wrote()
         self._check_response(response)
 
     @logfire.instrument("Reload automations")
@@ -350,12 +592,14 @@ class HAClient:
             f"/api/config/script/config/{script_id}",
             json=config,
         )
+        self._wrote()
         self._check_response(response)
 
     @logfire.instrument("Delete script: {script_id}")
     async def delete_script(self, script_id: str) -> None:
         """Delete a script."""
         response = await self.http.delete(f"/api/config/script/config/{script_id}")
+        self._wrote()
         self._check_response(response)
 
     @logfire.instrument("Reload scripts")
@@ -392,12 +636,14 @@ class HAClient:
             f"/api/config/scene/config/{scene_id}",
             json=config,
         )
+        self._wrote()
         self._check_response(response)
 
     @logfire.instrument("Delete scene: {scene_id}")
     async def delete_scene(self, scene_id: str) -> None:
         """Delete a scene."""
         response = await self.http.delete(f"/api/config/scene/config/{scene_id}")
+        self._wrote()
         self._check_response(response)
 
     @logfire.instrument("Reload scenes")
@@ -592,52 +838,85 @@ class HAClient:
     def invalidate_config_entries_cache(self) -> None:
         """Invalidate the config entries cache.
 
-        Call this after creating, updating, or deleting config entries.
+        Call this after creating, updating, or deleting config entries. The
+        entity registry is forgotten too: those writes add, remove and rename
+        entities.
         """
-        self._config_entries_cache = None
+        self._wrote()
 
     @logfire.instrument("Get config entry options: {entry_id}")
     async def get_config_entry_options(self, entry_id: str) -> dict[str, Any]:
-        """Get config entry options by creating and aborting an options flow.
+        """Get config entry options by walking an options flow and aborting it.
 
-        Returns the configuration data extracted from the options flow schema.
+        The first step's current values (each field's suggested_value) are
+        returned flat, as always. Some helpers have more steps (a
+        generic_thermostat's `presets`): each step is only shown once the one
+        before is submitted, so those are read by submitting every step its
+        own current values and reading the next, and their values are returned
+        under `steps`, keyed by step id ({"steps": {"presets": {...}}}).
+
+        Nothing changes in HA: an options flow only saves when its last step
+        is submitted, and this never submits a step HA marks as the last one
+        (`last_step: true`) or one it can't say about (`last_step` missing,
+        which a flow whose next step is chosen at run time reports). The flow
+        is aborted (DELETE) at the end. Checked against generic_thermostat:
+        the entry's `modified_at` is unchanged after a read.
         """
-        # Create an options flow to get the current configuration
+        base = "/api/config/config_entries/options/flow"
         response = await self.http.post(
-            "/api/config/config_entries/options/flow",
-            json={"handler": entry_id, "show_advanced_options": True},
+            base, json={"handler": entry_id, "show_advanced_options": True}
         )
         self._check_response(response)
         flow_data = response.json()
+        flow_id = flow_data.get("flow_id")
 
-        # Extract configuration from data_schema suggested_values
-        config: dict[str, Any] = {}
-        for field in flow_data.get("data_schema", []):
-            field_name = field.get("name")
-            if field_name and "description" in field:
-                suggested = field["description"].get("suggested_value")
-                if suggested is not None:
-                    config[field_name] = suggested
-            # Handle expandable fields (like advanced_options)
-            if field.get("type") == "expandable":
-                for subfield in field.get("schema", []):
-                    subfield_name = subfield.get("name")
-                    if subfield_name and "description" in subfield:
-                        suggested = subfield["description"].get("suggested_value")
-                        if suggested is not None:
-                            config[subfield_name] = suggested
+        try:
+            config: dict[str, Any] = {
+                "entry_id": entry_id,
+                # The entity type (sensor, binary_sensor, etc.) for template/group
+                "step_id": flow_data.get("step_id"),
+                **schema_values(flow_data.get("data_schema")),
+            }
+            steps = await self._read_later_steps(base, entry_id, flow_data)
+            if steps:
+                config["steps"] = steps
+            return config
+        finally:
+            # Clean up the flow (a flow that ended, e.g. aborted, is already gone)
+            if flow_id and flow_data.get("type") == "form":
+                with contextlib.suppress(Exception):
+                    await self.http.delete(f"{base}/{flow_id}")
 
-        # Clean up the flow
-        if "flow_id" in flow_data:
-            await self.http.delete(
-                f"/api/config/config_entries/options/flow/{flow_data['flow_id']}"
+    async def _read_later_steps(
+        self, base: str, entry_id: str, flow_data: dict[str, Any]
+    ) -> dict[str, dict[str, Any]]:
+        """Read the options flow steps after the first; see get_config_entry_options."""
+        steps: dict[str, dict[str, Any]] = {}
+        current = flow_data
+        for _ in range(MAX_FLOW_STEPS):
+            if current.get("type") != "form" or current.get("last_step") is not False:
+                return steps
+            submit = shape_for_schema(
+                current.get("data_schema"), schema_values(current.get("data_schema"))
             )
-
-        return {
-            "entry_id": entry_id,
-            "step_id": flow_data.get("step_id"),  # The entity type (sensor, binary_sensor, etc.)
-            **config,
-        }
+            response = await self.http.post(f"{base}/{current['flow_id']}", json=submit)
+            self._check_response(response)
+            current = response.json()
+            if current.get("type") != "form":
+                # last_step said there was more; HA ended the flow instead.
+                raise ValueError(
+                    f"Options flow for {entry_id} ended ({current.get('type')}) "
+                    "where HA announced another step"
+                )
+            if current.get("errors"):
+                # Its current options don't validate (an entity it uses was
+                # removed, say), so the next step can't be reached.
+                raise ValueError(
+                    f"Options flow for {entry_id} rejected its own current values "
+                    f"at step {current.get('step_id')}: {current['errors']}"
+                )
+            steps[current["step_id"]] = schema_values(current.get("data_schema"))
+        raise ValueError(f"Options flow for {entry_id} has more than {MAX_FLOW_STEPS} steps")
 
     @logfire.instrument("Update config entry title: {entry_id}")
     async def update_config_entry_title(self, entry_id: str, title: str) -> None:
@@ -661,21 +940,29 @@ class HAClient:
         base_url: str,
         result: dict[str, Any],
         form_data: dict[str, Any],
-        max_steps: int = 10,
+        steps: dict[str, Any] | None = None,
+        max_steps: int = MAX_FLOW_STEPS,
     ) -> dict[str, Any]:
         """Submit successive form steps until the flow finishes.
 
         Some helpers (e.g. generic_thermostat, filter) have multi-step options/config
         flows: the first submit returns another `form` rather than `create_entry`.
         Submitting only the first step abandons the flow and leaves the entry's
-        options unset. This drives the flow forward, sending each step the subset
-        of form_data matching that step's schema (empty when none match, which
-        completes optional steps like presets).
+        options unset. This drives the flow forward. Each later step gets:
+
+        - its values from `steps` (the file's `steps: {<step_id>: {...}}`, as
+          pull writes it) when the file has that step: they are the step's
+          whole state, so a value left out is cleared;
+        - otherwise the step's current values (the suggested_value HA shows),
+          overlaid with any matching top-level form_data. A step the file
+          doesn't describe is kept as it is in HA, never cleared: submitting
+          a step with nothing is what wiped a generic_thermostat's presets.
 
         Args:
             base_url: Flow endpoint base, e.g. "/api/config/config_entries/options/flow".
             result: The flow result after the initial submit.
             form_data: All available config fields (filtered per step).
+            steps: Later steps' values by step id.
         """
         flow_id = result.get("flow_id")
         for _ in range(max_steps):
@@ -687,12 +974,13 @@ class HAClient:
             if result_type != "form":
                 raise ValueError(f"Unexpected flow result: {result}")
 
-            step_fields = {
-                field.get("name")
-                for field in (result.get("data_schema") or [])
-                if field.get("name")
-            }
-            step_data = {k: v for k, v in form_data.items() if k in step_fields}
+            schema = result.get("data_schema")
+            step_id = result.get("step_id")
+            if steps and step_id in steps:
+                step_values = steps[step_id] or {}
+            else:
+                step_values = {**schema_values(schema), **form_data}
+            step_data = shape_for_schema(schema, step_values)
 
             response = await self.http.post(f"{base_url}/{flow_id}", json=step_data)
             self._check_response(response)
@@ -741,7 +1029,7 @@ class HAClient:
             form_data = {
                 k: v
                 for k, v in config.items()
-                if k not in ("entry_id", "step_id") and v is not None
+                if k not in ("entry_id", "step_id", "steps") and v is not None
             }
 
             response = await self.http.post(
@@ -753,7 +1041,7 @@ class HAClient:
 
             # Drive multi-step flows (e.g. generic_thermostat presets) to completion
             result = await self._drive_flow_to_completion(
-                "/api/config/config_entries/flow", result, form_data
+                "/api/config/config_entries/flow", result, form_data, config.get("steps")
             )
 
             entry_id = result["result"]["entry_id"]
@@ -790,7 +1078,7 @@ class HAClient:
             form_data = {
                 k: v
                 for k, v in config.items()
-                if k not in ("entry_id", "step_id", "name") and v is not None
+                if k not in ("entry_id", "step_id", "name", "steps") and v is not None
             }
 
             # Submit the form data, driving multi-step flows to completion
@@ -802,7 +1090,7 @@ class HAClient:
             result = response.json()
 
             await self._drive_flow_to_completion(
-                "/api/config/config_entries/options/flow", result, form_data
+                "/api/config/config_entries/options/flow", result, form_data, config.get("steps")
             )
 
             self.invalidate_config_entries_cache()
@@ -814,19 +1102,9 @@ class HAClient:
             raise
 
     # Template Helpers
-    async def get_template_helpers(self) -> list[dict[str, Any]]:
-        """Get all template helpers with their configurations."""
-        entries = await self.get_config_entries("template")
-        result = []
-        for entry in entries:
-            try:
-                config = await self.get_config_entry_options(entry["entry_id"])
-                config["name"] = entry.get("title", "")
-                result.append(config)
-            except Exception:
-                # Skip entries that can't be read
-                pass
-        return result
+    async def get_template_helpers(self, entry_ids: set[str] | None = None) -> list[dict[str, Any]]:
+        """Get all template helpers (see read_config_entry_helpers)."""
+        return await read_config_entry_helpers(self, "template", entry_ids)
 
     async def create_template_helper(self, entity_type: str, config: dict[str, Any]) -> str:
         """Create a template helper.
@@ -849,19 +1127,9 @@ class HAClient:
         await self.delete_config_entry(entry_id)
 
     # Group Helpers
-    async def get_group_helpers(self) -> list[dict[str, Any]]:
-        """Get all group helpers with their configurations."""
-        entries = await self.get_config_entries("group")
-        result = []
-        for entry in entries:
-            try:
-                config = await self.get_config_entry_options(entry["entry_id"])
-                config["name"] = entry.get("title", "")
-                result.append(config)
-            except Exception:
-                # Skip entries that can't be read
-                pass
-        return result
+    async def get_group_helpers(self, entry_ids: set[str] | None = None) -> list[dict[str, Any]]:
+        """Get all group helpers (see read_config_entry_helpers)."""
+        return await read_config_entry_helpers(self, "group", entry_ids)
 
     async def create_group_helper(self, entity_type: str, config: dict[str, Any]) -> str:
         """Create a group helper.
@@ -884,18 +1152,11 @@ class HAClient:
         await self.delete_config_entry(entry_id)
 
     # Integration Helpers (Riemann sum integral)
-    async def get_integration_helpers(self) -> list[dict[str, Any]]:
-        """Get all integration helpers with their configurations."""
-        entries = await self.get_config_entries("integration")
-        result = []
-        for entry in entries:
-            try:
-                config = await self.get_config_entry_options(entry["entry_id"])
-                config["name"] = entry.get("title", "")
-                result.append(config)
-            except Exception:
-                pass
-        return result
+    async def get_integration_helpers(
+        self, entry_ids: set[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Get all integration helpers (see read_config_entry_helpers)."""
+        return await read_config_entry_helpers(self, "integration", entry_ids)
 
     async def create_integration_helper(self, config: dict[str, Any]) -> str:
         """Create an integration helper."""
@@ -910,18 +1171,11 @@ class HAClient:
         await self.delete_config_entry(entry_id)
 
     # Utility Meter Helpers
-    async def get_utility_meter_helpers(self) -> list[dict[str, Any]]:
-        """Get all utility meter helpers with their configurations."""
-        entries = await self.get_config_entries("utility_meter")
-        result = []
-        for entry in entries:
-            try:
-                config = await self.get_config_entry_options(entry["entry_id"])
-                config["name"] = entry.get("title", "")
-                result.append(config)
-            except Exception:
-                pass
-        return result
+    async def get_utility_meter_helpers(
+        self, entry_ids: set[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Get all utility meter helpers (see read_config_entry_helpers)."""
+        return await read_config_entry_helpers(self, "utility_meter", entry_ids)
 
     async def create_utility_meter_helper(self, config: dict[str, Any]) -> str:
         """Create a utility meter helper."""
@@ -936,18 +1190,11 @@ class HAClient:
         await self.delete_config_entry(entry_id)
 
     # Threshold Helpers
-    async def get_threshold_helpers(self) -> list[dict[str, Any]]:
-        """Get all threshold helpers with their configurations."""
-        entries = await self.get_config_entries("threshold")
-        result = []
-        for entry in entries:
-            try:
-                config = await self.get_config_entry_options(entry["entry_id"])
-                config["name"] = entry.get("title", "")
-                result.append(config)
-            except Exception:
-                pass
-        return result
+    async def get_threshold_helpers(
+        self, entry_ids: set[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Get all threshold helpers (see read_config_entry_helpers)."""
+        return await read_config_entry_helpers(self, "threshold", entry_ids)
 
     async def create_threshold_helper(self, config: dict[str, Any]) -> str:
         """Create a threshold helper."""
@@ -962,18 +1209,9 @@ class HAClient:
         await self.delete_config_entry(entry_id)
 
     # Time of Day (TOD) Helpers
-    async def get_tod_helpers(self) -> list[dict[str, Any]]:
-        """Get all time of day helpers with their configurations."""
-        entries = await self.get_config_entries("tod")
-        result = []
-        for entry in entries:
-            try:
-                config = await self.get_config_entry_options(entry["entry_id"])
-                config["name"] = entry.get("title", "")
-                result.append(config)
-            except Exception:
-                pass
-        return result
+    async def get_tod_helpers(self, entry_ids: set[str] | None = None) -> list[dict[str, Any]]:
+        """Get all time of day helpers (see read_config_entry_helpers)."""
+        return await read_config_entry_helpers(self, "tod", entry_ids)
 
     async def create_tod_helper(self, config: dict[str, Any]) -> str:
         """Create a time of day helper."""
@@ -991,18 +1229,25 @@ class HAClient:
 
     @logfire.instrument("Get entity registry")
     async def get_entity_registry(self) -> list[dict[str, Any]]:
-        """Get all entity registry entries."""
-        result = await self.send_command("config/entity_registry/list")
-        return result if isinstance(result, list) else []
+        """Get all entity registry entries.
 
-    async def get_entity_registry_cached(self) -> list[dict[str, Any]]:
-        """Get all entity registry entries, with in-memory caching.
-
-        Results are cached for the duration of the client session.
+        Cached until this client next writes anything (see _wrote): the list
+        runs to megabytes, and every helper syncer used to fetch it again,
+        a few hundred milliseconds each time.
         """
         if self._entity_registry_cache is None:
-            self._entity_registry_cache = await self.get_entity_registry()
+            result = await self.send_command("config/entity_registry/list")
+            self._entity_registry_cache = result if isinstance(result, list) else []
         return self._entity_registry_cache
+
+    async def get_entity_registry_cached(self) -> list[dict[str, Any]]:
+        """Get all entity registry entries (cached; same as get_entity_registry)."""
+        return await self.get_entity_registry()
+
+    def _wrote(self) -> None:
+        """Forget what may have changed after a write: config entries and the entity registry."""
+        self._config_entries_cache = None
+        self._entity_registry_cache = None
 
     @logfire.instrument("Get entity registry entry: {entity_id}")
     async def get_entity_registry_entry(self, entity_id: str) -> dict[str, Any] | None:
