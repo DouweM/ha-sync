@@ -13,6 +13,7 @@ import pytest
 
 from ha_sync.sync.base import DiffItem
 from ha_sync.sync.config_entries import ConfigEntrySyncer
+from ha_sync.sync.helper_files import helper_filename
 from ha_sync.sync.templates import TemplateSyncer
 from ha_sync.utils import dump_yaml
 
@@ -277,7 +278,7 @@ def test_helper_file_follows_its_entity_id() -> None:
     Two template sensors both named "Douwe" (or two "Grid Energy"s) would
     otherwise fight over one file, and a display-name change would move it.
     """
-    name_of = ConfigEntrySyncer._filename
+    name_of = helper_filename
     assert name_of({"id": "sensor.douwe_where", "name": "Douwe"}, "e1") == "douwe_where.yaml"
     assert (
         name_of({"id": "sensor.douwe_where_2cb5cc6aa51f615a", "name": "Douwe"}, "e2")
@@ -286,3 +287,5 @@ def test_helper_file_follows_its_entity_id() -> None:
     # No entity id yet (a helper created locally before its first push).
     assert name_of({"name": "Office Heater"}, "e3") == "office_heater.yaml"
     assert name_of({"id": None, "name": "Office Heater"}, "e3") == "office_heater.yaml"
+    # A short id (no domain yet) names the file like its expanded form.
+    assert name_of({"id": "douwe_where", "name": "Douwe"}, "e4") == "douwe_where.yaml"
