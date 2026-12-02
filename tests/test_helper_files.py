@@ -17,6 +17,7 @@ from ha_sync.sync.config_entries import ConfigEntrySyncer
 from ha_sync.sync.groups import GroupSyncer
 from ha_sync.sync.helper_files import (
     HelperFile,
+    PlacementError,
     helper_filename,
     place_helper_files,
     primary_entity,
@@ -447,7 +448,10 @@ def test_place_restores_set_aside_files_on_error(
         raise OSError("disk full")
 
     monkeypatch.setattr(helper_files, "dump_yaml", boom)
-    with pytest.raises(OSError):
+    with pytest.raises(PlacementError) as raised:
         place_helper_files(tmp_path, files)
+    assert isinstance(raised.value.__cause__, OSError)
+    assert raised.value.done == []
+    assert sorted(p.key for p in raised.value.failed) == ["A", "B"]
     assert sorted(f.name for f in tmp_path.iterdir()) == ["a.yaml", "b.yaml"]
     assert load_yaml(tmp_path / "a.yaml") == {"entry_id": "A", "v": 1}

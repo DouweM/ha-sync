@@ -94,6 +94,21 @@ class Placement:
     new: Path
 
 
+class PlacementError(Exception):
+    """place_helper_files stopped part way.
+
+    `done` are the placements that happened (written or moved); `failed` are
+    the ones that didn't, each back in the file it was in before (or named in
+    the message, if it couldn't be put back). Callers report only `failed` as
+    errors: the rest really are on disk.
+    """
+
+    def __init__(self, message: str, done: list[Placement], failed: list[Placement]) -> None:
+        super().__init__(message)
+        self.done = done
+        self.failed = failed
+
+
 def _yaml_files(directory: Path) -> set[str]:
     if not directory.is_dir():
         return set()
@@ -177,6 +192,25 @@ def place_helper_files(
         return placements
 
     by_key = {f.key: f for f in files}
+    done: list[Placement] = []
+    try:
+        _apply_placements(directory, placements, by_key, done)
+    except Exception as e:
+        failed = [p for p in placements if p.action != "unchanged" and p not in done]
+        error = PlacementError(str(e), done, failed)
+        for note in getattr(e, "__notes__", []):
+            error.add_note(note)
+        raise error from e
+    return placements
+
+
+def _apply_placements(
+    directory: Path,
+    placements: list[Placement],
+    by_key: dict[str, HelperFile],
+    done: list[Placement],
+) -> None:
+    """The writing half of place_helper_files; appends to `done` as it goes."""
     # The plan never targets a file that stays; check anyway, before touching anything.
     vacated = {p.old.name for p in placements if p.action == "renamed" and p.old}
     for p in placements:
@@ -213,6 +247,7 @@ def place_helper_files(
             else:
                 assert f.content is not None
                 dump_yaml(f.content, p.new)
+            done.append(p)
     except Exception as e:
         # Put every helper still set aside back where it was, so none is left
         # hidden in a dotfile that the next sync would read as a deletion.
@@ -229,4 +264,3 @@ def place_helper_files(
         if stranded:
             e.add_note(f"Helpers left in temporary files: {', '.join(stranded)}")
         raise
-    return placements
