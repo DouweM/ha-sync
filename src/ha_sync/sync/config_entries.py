@@ -646,10 +646,10 @@ class ConfigEntrySyncer(BaseSyncer):
         report_placements(placements, None, dry_run)
 
         if sync_deletions:
-            # remote is guaranteed to be fetched for deletions (has_deletions check or force mode)
-            assert remote is not None
-
+            # remote is fetched for deletions (has_deletions check or force mode);
+            # a push with none to delete may not have it.
             if force:
+                assert remote is not None
                 # Force mode: delete all remote items not in local
                 items_to_delete = [entry_id for entry_id in remote if entry_id not in local]
             else:
@@ -659,6 +659,7 @@ class ConfigEntrySyncer(BaseSyncer):
                 ]
 
             for entry_id in items_to_delete:
+                assert remote is not None
                 file_path = self.local_path / helper_filename(
                     remote[entry_id], entry_id, self._by_name
                 )

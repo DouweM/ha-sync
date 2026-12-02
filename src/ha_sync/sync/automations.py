@@ -326,13 +326,8 @@ class AutomationSyncer(BaseSyncer):
                             console.print(f"  [green]Created[/green] {rel_path}")
 
                         # Check if file should be renamed to match alias
-                        if current_filename and alias:
-                            expected_filename = filename_from_name(alias, auto_id)
-                            if current_filename != expected_filename:
-                                old_path = self.local_path / current_filename
-                                new_path = self.local_path / expected_filename
-                                if old_path.exists() and not new_path.exists():
-                                    files_to_rename.append((old_path, new_path))
+                        if move := self.alias_rename(auto_id, config):
+                            files_to_rename.append(move)
 
                     except Exception as e:
                         result.errors.append((auto_id, str(e)))
@@ -366,17 +361,45 @@ class AutomationSyncer(BaseSyncer):
                             console.print(f"  [yellow]Updated[/yellow] {rel_path}")
 
                         # Check if file should be renamed to match alias
-                        if current_filename and alias:
-                            expected_filename = filename_from_name(alias, auto_id)
-                            if current_filename != expected_filename:
-                                old_path = self.local_path / current_filename
-                                new_path = self.local_path / expected_filename
-                                if old_path.exists() and not new_path.exists():
-                                    files_to_rename.append((old_path, new_path))
+                        if move := self.alias_rename(auto_id, config):
+                            files_to_rename.append(move)
 
                     except Exception as e:
                         result.errors.append((auto_id, str(e)))
                         console.print(f"  [red]Error[/red] {rel_path}: {e}")
+
+                elif item.status == "renamed" and item.new_id:
+                    # The `id` in a file changed: HA has no rename, so the new
+                    # id is created and the old one deleted, in that order (a
+                    # failed create leaves the old automation running).
+                    new_id = item.new_id
+                    config = local.get(new_id, {})
+                    push_config = {
+                        k: v
+                        for k, v in Automation.normalize(
+                            {k: v for k, v in config.items() if not k.startswith("_")}
+                        ).items()
+                        if k != "id"
+                    }
+                    rel_path = relative_path(
+                        self.local_path / config.get("_filename", f"{new_id}.yaml")
+                    )
+                    try:
+                        if dry_run:
+                            console.print(
+                                f"  [cyan]Would re-create[/cyan] {rel_path} as {new_id} "
+                                f"(deleting {auto_id})"
+                            )
+                        else:
+                            await self.client.save_automation_config(new_id, push_config)
+                            await self.client.delete_automation(auto_id)
+                            console.print(
+                                f"  [blue]Renamed[/blue] {rel_path} ({auto_id} -> {new_id})"
+                            )
+                        result.renamed.append((auto_id, new_id))
+                    except Exception as e:
+                        result.errors.append((auto_id, str(e)))
+                        console.print(f"  [red]Error renaming[/red] {rel_path}: {e}")
 
                 elif item.status == "deleted" and sync_deletions:
                     alias = item.remote.get("alias", "") if item.remote else ""
@@ -431,6 +454,43 @@ class AutomationSyncer(BaseSyncer):
                 )
 
         return result
+
+    def id_changes(
+        self, base: dict[str, dict[str, Any]], local: dict[str, dict[str, Any]]
+    ) -> dict[str, str]:
+        """Old id -> new id, for each file whose `id` changed since `base`.
+
+        `base` is what each id's file held before: HEAD, and what ha-sync last
+        pushed (an id changed and committed but not pushed is only there).
+        An automation is keyed by the `id` inside its file, so editing that
+        id reads as one automation deleted and another created; push treats
+        it as the rename it is (see the "renamed" status in push). The caller
+        checks HA has the old id and not the new one.
+        """
+        gone = {data.get("_filename"): old for old, data in base.items() if old not in local}
+        return {
+            gone[data["_filename"]]: new
+            for new, data in local.items()
+            if data.get("_filename") in gone
+        }
+
+    def alias_rename(self, auto_id: str, config: dict[str, Any]) -> tuple[Path, Path] | None:
+        """Where pushing this automation moves its file to match its alias, if anywhere.
+
+        Push previews list it too (`old -> new`), so nothing moves unannounced.
+        """
+        alias = config.get("alias", "")
+        current_filename = config.get("_filename", "")
+        if not (current_filename and alias):
+            return None
+        expected_filename = filename_from_name(alias, auto_id)
+        if current_filename == expected_filename:
+            return None
+        old_path = self.local_path / current_filename
+        new_path = self.local_path / expected_filename
+        if old_path.exists() and not new_path.exists():
+            return old_path, new_path
+        return None
 
     @logfire.instrument("Diff automations")
     async def diff(self, remote: dict[str, dict[str, Any]] | None = None) -> list[DiffItem]:

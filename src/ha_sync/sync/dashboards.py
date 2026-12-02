@@ -1,5 +1,6 @@
 """Dashboard sync implementation with view splitting."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,29 @@ DASHBOARD_PREFIX = "dashboard-"
 # hoisted config keys like swipe_nav/strategy) when splitting a dashboard into
 # per-view units for three-way diffing.
 META_UNIT = "_meta"
+# The order of a dashboard's views, as a unit of its own: reordering views is a
+# change to the dashboard that is diffed, previewed and pushed like any other.
+ORDER_UNIT = "_order"
+
+
+def _order_status(base: dict[str, Any] | None, current: dict[str, Any] | None) -> str | None:
+    """Whether a dashboard's view order changed: "modified" when the views
+    both have are in another order. A view added or removed is its own unit's
+    change, not one of order; a whole dashboard added or removed has no order
+    change either."""
+    if base is None or current is None:
+        return None
+    before, after = base.get("order", []), current.get("order", [])
+    shared = set(before) & set(after)
+    if [k for k in before if k in shared] == [k for k in after if k in shared]:
+        return None
+    return "modified"
+
+
+class ViewKeyCollision(ValueError):
+    """Two views of one dashboard have the same identity (no `path`, and the
+    same title), so a per-view diff or merge can't tell them apart: one of
+    them would silently replace the other."""
 
 
 @dataclass
@@ -50,6 +74,8 @@ class DashboardViewDiff:
     remote_only: list[ThreeWayDiffItem] = field(default_factory=list)
     conflicts: list[ThreeWayDiffItem] = field(default_factory=list)
     merged_remote: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Dashboards left out because views collide (dir -> what collides).
+    collisions: dict[str, str] = field(default_factory=dict)
 
 
 def dir_name_from_url_path(url_path: str | None) -> str:
@@ -80,6 +106,7 @@ class DashboardSyncer(BaseSyncer):
 
     def __init__(self, client: HAClient, config: SyncConfig) -> None:
         super().__init__(client, config)
+        self._dashboard_list: list[dict[str, Any]] | None = None
 
     @property
     def local_path(self) -> Path:
@@ -292,7 +319,9 @@ class DashboardSyncer(BaseSyncer):
         views = config.get("views", [])
         for i, view in enumerate(views):
             # Add position field (1-indexed for user-friendliness)
-            view_with_position = {"position": i + 1, **view}
+            # The index wins: a `position` HA kept in a view's config from an
+            # earlier push says nothing about where the view is now.
+            view_with_position = {**view, "position": i + 1}
 
             # Determine filename from view path or title, prefixed with index
             view_path = view.get("path")
@@ -513,7 +542,7 @@ class DashboardSyncer(BaseSyncer):
                     require_admin=meta.get("require_admin", False),
                 )
                 # Copy config to new dashboard
-                await self.client.save_dashboard_config(config, new_url_path)
+                await self.client.save_dashboard_config(self._for_ha(config), new_url_path)
                 # Delete old dashboard
                 await self.client.delete_dashboard(old_url_path)
 
@@ -537,11 +566,16 @@ class DashboardSyncer(BaseSyncer):
             ]
         else:
             # Normal mode: only items from diff (added or modified)
+            # An item can carry what to send (see DiffItem.push_data): the
+            # dashboard HA has with only the previewed views replaced.
             items_to_process = [
-                (item.entity_id, local[item.entity_id])
+                (item.entity_id, item.push_data or local[item.entity_id])
                 for item in diff_items
-                if item.status in ("added", "modified") and item.entity_id in local
+                if item.status in ("added", "modified")
+                and (item.push_data is not None or item.entity_id in local)
             ]
+        # Force mode pushes the local dashboards whole, metadata included.
+        update_meta = {item.entity_id for item in diff_items if item.update_meta or force}
 
         for dir_name, data in items_to_process:
             config = data["config"]
@@ -564,12 +598,24 @@ class DashboardSyncer(BaseSyncer):
                     is_update = diff_status_map.get(dir_name) == "modified"
 
                 if is_update:
+                    meta_changes = (
+                        await self._meta_changes(url_path, meta)
+                        if dir_name in update_meta
+                        else None
+                    )
                     if dry_run:
                         console.print(f"  [cyan]Would update[/cyan] {rel_dir_path}/")
+                        if meta_changes:
+                            console.print(f"    [cyan]Would update[/cyan] {meta_changes[1]}")
                         result.updated.append(dir_name)
                         continue
 
-                    await self.client.save_dashboard_config(config, url_path)
+                    await self.client.save_dashboard_config(self._for_ha(config), url_path)
+                    # The config save leaves the title, icon and sidebar flags
+                    # alone: they are the dashboard's own record.
+                    if meta_changes:
+                        dashboard_id, changes = meta_changes
+                        await self.client.update_dashboard(dashboard_id, **changes)
                     result.updated.append(dir_name)
                     console.print(f"  [yellow]Updated[/yellow] {rel_dir_path}/")
                 else:
@@ -581,7 +627,7 @@ class DashboardSyncer(BaseSyncer):
                             result.created.append(dir_name)
                             continue
 
-                        await self.client.save_dashboard_config(config, None)
+                        await self.client.save_dashboard_config(self._for_ha(config), None)
                         result.created.append(dir_name)
                         console.print(f"  [green]Created[/green] {rel_dir_path}/")
                     else:
@@ -600,7 +646,7 @@ class DashboardSyncer(BaseSyncer):
                             require_admin=meta.get("require_admin", False),
                         )
                         # Then save the config
-                        await self.client.save_dashboard_config(config, url_path)
+                        await self.client.save_dashboard_config(self._for_ha(config), url_path)
                         result.created.append(dir_name)
                         console.print(f"  [green]Created[/green] {rel_dir_path}/")
 
@@ -660,6 +706,34 @@ class DashboardSyncer(BaseSyncer):
             self._rename_view_files(local)
 
         return result
+
+    @staticmethod
+    def _for_ha(config: dict[str, Any]) -> dict[str, Any]:
+        """A dashboard config as HA gets it: without the local files' `position`
+        (their order is the list's), which HA would otherwise keep and hand back."""
+        if "views" not in config:
+            return config
+        views = [{k: v for k, v in view.items() if k != "position"} for view in config["views"]]
+        return {**config, "views": views}
+
+    async def _meta_changes(
+        self, url_path: str | None, meta: dict[str, Any]
+    ) -> tuple[str, dict[str, Any]] | None:
+        """The dashboard id and the title/icon/sidebar/admin fields `meta`
+        changes in HA's dashboard list, or None if it changes none."""
+        if url_path is None:
+            return None  # The default dashboard has no entry in the list.
+        if self._dashboard_list is None:
+            self._dashboard_list = await self.client.get_dashboards()
+        entry = next((d for d in self._dashboard_list if d.get("url_path") == url_path), None)
+        if entry is None or entry.get("id") is None:
+            return None
+        changes = {
+            key: meta[key]
+            for key in ("title", "icon", "show_in_sidebar", "require_admin")
+            if meta.get(key) is not None and meta[key] != entry.get(key)
+        }
+        return (str(entry["id"]), changes) if changes else None
 
     def _rename_view_files(self, local: dict[str, dict[str, Any]]) -> None:
         """Rename view files to match their position and title/path after push."""
@@ -814,22 +888,55 @@ class DashboardSyncer(BaseSyncer):
             document["views"] = normalized["views"]
         return document
 
-    def _split_into_units(self, entity: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    def _split_into_units(
+        self, entity: dict[str, Any] | None, by_position: bool = False
+    ) -> dict[str, dict[str, Any]]:
         """Split a dashboard ``{"meta", "config"}`` into per-view + meta units.
 
-        Returns a dict keyed by ``_view_key`` (and ``META_UNIT``) mapping to
-        normalized, position-stripped content suitable for three-way comparison.
+        Returns a dict keyed by ``_view_key`` (and ``META_UNIT``, and
+        ``ORDER_UNIT`` for a dashboard with views) mapping to normalized,
+        position-stripped content suitable for three-way comparison.
+        `by_position`: see `view_order`. Raises ViewKeyCollision.
         """
         if entity is None:
             return {}
         meta = entity.get("meta") or {}
         config = entity.get("config") or {}
         units: dict[str, dict[str, Any]] = {META_UNIT: self._meta_unit(meta, config)}
-        for index, view in enumerate(config.get("views", [])):
+        for key, view in self._index_raw_views(entity).items():
             normalized = View.normalize(view)
             normalized.pop("position", None)
-            units[self._view_key(view, index)] = normalized
+            units[key] = normalized
+        if "views" in config:
+            units[ORDER_UNIT] = {"order": self.view_order(entity, by_position)}
         return units
+
+    def view_order(self, entity: dict[str, Any] | None, by_position: bool = False) -> list[str]:
+        """The keys of a dashboard's views, in order.
+
+        `by_position` for local files (here or at HEAD): their order is their
+        `position`, as `_rename_view_files` puts them after a push, falling back
+        to the file order. HA's order is its list's.
+        """
+        keys = list(self._index_raw_views(entity))
+        if not by_position or entity is None:
+            return keys
+        views = (entity.get("config") or {}).get("views", [])
+        positions = [view.get("position", 999) for view in views]
+        return [key for _, _, key in sorted(zip(positions, range(len(keys)), keys, strict=True))]
+
+    def view_key_collisions(self, entity: dict[str, Any] | None) -> list[str]:
+        """View keys more than one view of this dashboard has."""
+        if entity is None:
+            return []
+        seen: set[str] = set()
+        twice: list[str] = []
+        for index, view in enumerate((entity.get("config") or {}).get("views", [])):
+            key = self._view_key(view, index)
+            if key in seen and key not in twice:
+                twice.append(key)
+            seen.add(key)
+        return twice
 
     def _view_file_path(self, dir_name: str, view: dict[str, Any]) -> str:
         """Relative path of the view file for diff reporting and path filtering."""
@@ -857,6 +964,8 @@ class DashboardSyncer(BaseSyncer):
         local: dict[str, dict[str, Any]],
         remote: dict[str, dict[str, Any]],
         conflict_resolution: str = "none",
+        recorded: dict[str, dict[str, dict[str, Any] | None]] | None = None,
+        committed_since: Callable[[str, str], bool] | None = None,
     ) -> DashboardViewDiff:
         """Per-view three-way diff across all dashboards.
 
@@ -874,6 +983,15 @@ class DashboardSyncer(BaseSyncer):
                 the affected dashboard is added to ``merged_remote`` so callers
                 can pull the per-view resolution without clobbering disjoint
                 local edits in the same dashboard.
+            recorded: Per dashboard, the units as ha-sync last synced them
+                (None: absent on both sides; see ha_sync.state). Each one is
+                that unit's base instead of HEAD's.
+            committed_since: (dir, unit) -> whether HEAD's version of that
+                unit was committed after ha-sync recorded it. A local change
+                back to HEAD's version that wasn't is marked `reverts`.
+
+        A dashboard whose views collide (see ViewKeyCollision) on any side is
+        left out, and named in ``collisions``.
         """
         result = DashboardViewDiff()
         all_dirs = set(base) | set(local) | set(remote)
@@ -883,9 +1001,27 @@ class DashboardSyncer(BaseSyncer):
             local_entity = local.get(dir_name)
             remote_entity = remote.get(dir_name)
 
-            base_units = self._split_into_units(base_entity)
-            local_units = self._split_into_units(local_entity)
+            colliding = {
+                side: keys
+                for side, entity in (("local", local_entity), ("HA", remote_entity))
+                if (keys := self.view_key_collisions(entity))
+            }
+            if colliding:
+                result.collisions[dir_name] = "; ".join(
+                    f"{side}: {', '.join(keys)}" for side, keys in colliding.items()
+                )
+                continue
+
+            head_units = self._split_into_units(base_entity, by_position=True)
+            local_units = self._split_into_units(local_entity, by_position=True)
             remote_units = self._split_into_units(remote_entity)
+            base_units = dict(head_units)
+            dir_recorded = (recorded or {}).get(dir_name) or {}
+            for unit_key, value in dir_recorded.items():
+                if value is None:
+                    base_units.pop(unit_key, None)
+                else:
+                    base_units[unit_key] = value
 
             # Index raw (un-normalized) views by key on each side so we can
             # reassemble the merged config from whichever side won.
@@ -904,14 +1040,17 @@ class DashboardSyncer(BaseSyncer):
                 lo = local_units.get(unit_key)
                 re_ = remote_units.get(unit_key)
 
-                local_status = _compute_status(b, lo)
-                remote_status = _compute_status(b, re_)
+                status = _order_status if unit_key == ORDER_UNIT else _compute_status
+                local_status = status(b, lo)
+                remote_status = status(b, re_)
 
                 if local_status is None and remote_status is None:
                     continue  # Unit unchanged on both sides.
 
                 if unit_key == META_UNIT:
                     fp = relative_path(self.local_path / dir_name / META_FILE)
+                elif unit_key == ORDER_UNIT:
+                    fp = relative_path(self.local_path / dir_name)
                 else:
                     raw_for_path = (
                         remote_views.get(unit_key)
@@ -922,6 +1061,7 @@ class DashboardSyncer(BaseSyncer):
                     fp = self._view_file_path(dir_name, raw_for_path)
 
                 if local_status is not None and remote_status is None:
+                    head = head_units.get(unit_key)
                     result.local_only.append(
                         ThreeWayDiffItem(
                             entity_id=dir_name,
@@ -934,6 +1074,18 @@ class DashboardSyncer(BaseSyncer):
                             remote=re_,
                             file_path=fp,
                             has_conflict=False,
+                            unit=unit_key,
+                            # The file went back to HEAD (checkout, stash) after
+                            # ha-sync pushed: pushing it would revert HA.
+                            reverts=unit_key in dir_recorded
+                            and (
+                                head == lo
+                                if unit_key != ORDER_UNIT
+                                else head is not None
+                                and lo is not None
+                                and _order_status(head, lo) is None
+                            )
+                            and not (committed_since and committed_since(dir_name, unit_key)),
                         )
                     )
                 elif local_status is None and remote_status is not None:
@@ -950,11 +1102,12 @@ class DashboardSyncer(BaseSyncer):
                             remote=re_,
                             file_path=fp,
                             has_conflict=False,
+                            unit=unit_key,
                         )
                     )
                 else:
                     # Both sides changed.
-                    if lo == re_:
+                    if lo == re_ or (unit_key == ORDER_UNIT and _order_status(lo, re_) is None):
                         continue  # Same change on both sides: no action.
                     conflict_keys.add(unit_key)
                     dir_has_conflict = True
@@ -970,6 +1123,7 @@ class DashboardSyncer(BaseSyncer):
                             remote=re_,
                             file_path=fp,
                             has_conflict=True,
+                            unit=unit_key,
                         )
                     )
 
@@ -1040,6 +1194,62 @@ class DashboardSyncer(BaseSyncer):
                 }
 
         return result
+
+    def merge_views(
+        self,
+        onto: dict[str, Any] | None,
+        source: dict[str, Any],
+        units: set[str],
+        source_is_local: bool = True,
+    ) -> dict[str, Any]:
+        """A dashboard ``{"meta", "config"}``: `onto` with just `units` taken from `source`.
+
+        HA saves a dashboard whole, so pushing (or pulling) some of its views
+        means sending the other side's dashboard with only those views
+        replaced: push merges local units onto HA's dashboard
+        (`source_is_local`), a per-view pull merges HA's units onto the local
+        one. A unit missing from `source` is dropped; a view only `source` has
+        goes after the view it follows there. Dashboard-level keys (title,
+        swipe_nav, strategy, ...) come from `source` only when its ``_meta``
+        unit is selected or `onto` is None. With ``_order`` selected, the views
+        both sides have take `source`'s order, in the places they hold in
+        `onto`; a view only `onto` has keeps its place.
+
+        Raises ViewKeyCollision when views collide on either side.
+        """
+        for entity in (onto, source):
+            if collisions := self.view_key_collisions(entity):
+                raise ViewKeyCollision(", ".join(collisions))
+
+        source_views = self._index_raw_views(source)
+        onto_views = self._index_raw_views(onto)
+        source_order = self.view_order(source, by_position=source_is_local)
+        onto_order = self.view_order(onto, by_position=not source_is_local)
+
+        frame = source if onto is None or META_UNIT in units else onto
+        meta = dict(frame.get("meta") or {})
+        config = {k: v for k, v in (frame.get("config") or {}).items() if k != "views"}
+
+        order = list(onto_order)
+        if ORDER_UNIT in units:
+            shared = [key for key in source_order if key in onto_views]
+            slots = iter(shared)
+            order = [next(slots) if key in source_views else key for key in order]
+        previous: str | None = None
+        for key in source_order:
+            if key in units and key not in onto_views and key not in order:
+                index = order.index(previous) + 1 if previous in order else 0
+                order.insert(index, key)
+            previous = key
+
+        views: list[dict[str, Any]] = []
+        for key in order:
+            view = source_views.get(key) if key in units else onto_views.get(key)
+            if view is not None:
+                views.append(view)
+        if "strategy" not in config:
+            config["views"] = views
+        return {"meta": meta, "config": config}
 
     def _index_raw_views(self, entity: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
         """Map view key -> raw (un-normalized) view dict for an entity side."""
