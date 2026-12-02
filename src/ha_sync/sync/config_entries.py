@@ -36,11 +36,13 @@ from .base import (
     DiffItem,
     SyncResult,
     rename_config_entry_helper,
+    report_placement_error,
     report_placements,
 )
 from .helper_files import (
     NAMED_BY_DISPLAY_NAME,
     HelperFile,
+    PlacementError,
     helper_filename,
     place_helper_files,
     primary_entity,
@@ -347,7 +349,8 @@ class ConfigEntrySyncer(BaseSyncer):
         changed in HA, so without it a file named the old way stays put until
         its helper changes. Collision-safe (see place_helper_files); only files
         with an entry_id move, and with `include` only those it accepts.
-        Returns (old, new) for each file that moves (or would).
+        Returns (old, new) for each file that moves (or would). Raises
+        PlacementError if a move fails; its `done` holds the moves that happened.
         """
         files = [
             HelperFile(entry_id, entry_id, data, current=data["_filename"])
@@ -389,6 +392,7 @@ class ConfigEntrySyncer(BaseSyncer):
         sync_deletions: bool = False,
         dry_run: bool = False,
         remote: dict[str, Any] | None = None,
+        report_orphans: bool = True,
     ) -> SyncResult:
         """Pull helpers from Home Assistant to local files."""
         result = SyncResult(created=[], updated=[], deleted=[], renamed=[], errors=[])
@@ -431,10 +435,10 @@ class ConfigEntrySyncer(BaseSyncer):
             placements = place_helper_files(
                 self.local_path, files, dry_run=dry_run, by_name=self._by_name
             )
-        except Exception as e:
-            result.errors.extend((f.key, str(e)) for f in files)
-            console.print(f"  [red]Error[/red] {relative_path(self.local_path)}: {e}")
-            placements = []
+        except PlacementError as e:
+            # Only what didn't land is an error; the rest was written.
+            placements = e.done
+            report_placement_error(e, result, self.local_path)
         report_placements(placements, result, dry_run)
 
         if sync_deletions:
@@ -453,7 +457,7 @@ class ConfigEntrySyncer(BaseSyncer):
                             result.deleted.append(entry_id)
         else:
             orphaned = [eid for eid in local if eid not in remote]
-            if orphaned:
+            if orphaned and report_orphans:
                 console.print(
                     f"  [dim]{len(orphaned)} local file(s) not in HA "
                     "(use --sync-deletions to remove)[/dim]"
@@ -633,9 +637,11 @@ class ConfigEntrySyncer(BaseSyncer):
                 dry_run=dry_run,
                 by_name=self._by_name,
             )
-            report_placements(placements, None, dry_run)
-        except Exception as e:
-            console.print(f"  [red]Error[/red] moving files to their ids: {e}")
+        except PlacementError as e:
+            # HA has the change already; only the file stayed where it was.
+            placements = e.done
+            report_placement_error(e, None, self.local_path)
+        report_placements(placements, None, dry_run)
 
         if sync_deletions:
             # remote is guaranteed to be fetched for deletions (has_deletions check or force mode)

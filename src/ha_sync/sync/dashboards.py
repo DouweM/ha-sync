@@ -359,6 +359,7 @@ class DashboardSyncer(BaseSyncer):
         sync_deletions: bool = False,
         dry_run: bool = False,
         remote: dict[str, Any] | None = None,
+        report_orphans: bool = True,
     ) -> SyncResult:
         """Pull dashboards from Home Assistant to local files."""
         result = SyncResult(created=[], updated=[], deleted=[], renamed=[], errors=[])
@@ -426,7 +427,7 @@ class DashboardSyncer(BaseSyncer):
         else:
             # Warn about local directories without remote counterpart
             orphaned = [d for d in local if d not in remote]
-            if orphaned:
+            if orphaned and report_orphans:
                 console.print(
                     f"  [dim]{len(orphaned)} local dashboard(s) not in HA "
                     "(use --sync-deletions to remove)[/dim]"
