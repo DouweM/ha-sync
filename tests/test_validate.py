@@ -1,6 +1,8 @@
 """Tests for `ha-sync validate` and the checks behind it."""
 
 import asyncio
+import json
+import re
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -16,8 +18,9 @@ from ha_sync.validation import (
     clean_render_error,
     collect_templates,
     config_entry_helper_errors,
-    find_template_visibility,
+    find_template_conditions,
     is_genuine_error,
+    loaded_names,
     render_templates,
     template_syntax_error,
 )
@@ -29,6 +32,22 @@ runner = CliRunner()
 
 def _by_path(refs: list[TemplateRef]) -> dict[str, TemplateRef]:
     return {ref.path: ref for ref in refs}
+
+
+class TestLoadedNames:
+    def test_excludes_what_the_template_binds(self) -> None:
+        template = (
+            "{% from 'people.jinja' import who as w %}{% import 'x.jinja' as x %}"
+            "{% set a = 1 %}{% set ns = namespace(n=0) %}"
+            "{% macro m(arg) %}{{ arg }}{{ caller() }}{% endmacro %}"
+            "{% for item in states.light %}{{ loop.index }}{{ item }}{% endfor %}"
+            "{{ a }}{{ w() }}{{ x.y }}{{ m(1) }}{{ whoo }}{{ trigger.id }}"
+            "{{ 1 | float(0) }}{{ 'a' is match('a') }}"
+        )
+        assert loaded_names(template) == {"namespace", "states", "whoo", "trigger"}
+
+    def test_bare_name_in_condition(self) -> None:
+        assert loaded_names("{% if whoo == 'Douwe' %}x{% endif %}") == {"whoo"}
 
 
 class TestTemplateSyntax:
@@ -223,16 +242,41 @@ class TestTemplateVisibility:
                 }
             ],
         }
-        assert find_template_visibility(view) == [
+        assert find_template_conditions(view) == [
             "badges[0].visibility[0]",
             "sections[0].visibility[0].conditions[1]",
             "sections[0].cards[0].cards[0].visibility[1]",
             "sections[0].cards[1].card.cards[0].visibility[0]",
         ]
 
+    def test_conditional_and_entity_filter_cards(self) -> None:
+        tmpl = {"condition": "template", "value_template": "{{ true }}"}
+        view = {
+            "cards": [
+                {"type": "conditional", "conditions": [tmpl], "card": {"type": "tile"}},
+                {
+                    "type": "entities",
+                    "entities": [{"type": "conditional", "conditions": [tmpl], "row": {}}],
+                },
+                {
+                    "type": "entity-filter",
+                    "conditions": [tmpl],
+                    "entities": [{"entity": "light.x", "conditions": [tmpl]}],
+                },
+                # Some other card's own `conditions` are its business
+                {"type": "custom:other", "conditions": [tmpl]},
+            ]
+        }
+        assert find_template_conditions(view) == [
+            "cards[0].conditions[0]",
+            "cards[1].entities[0].conditions[0]",
+            "cards[2].conditions[0]",
+            "cards[2].entities[0].conditions[0]",
+        ]
+
     def test_none_when_clean(self) -> None:
         view = {"cards": [{"type": "tile", "visibility": [{"condition": "state"}]}]}
-        assert find_template_visibility(view) == []
+        assert find_template_conditions(view) == []
 
 
 class TestConfigEntryHelper:
@@ -275,10 +319,22 @@ class TestRenderErrors:
             "TemplateSyntaxError: unexpected '}'",
             "UndefinedError: the template 'people.jinja' (imported on line 1) does not "
             "export the requested name 'nosuch'",
+            "TypeError: timestamp_custom() takes from 1 to 5 positional arguments but 7 were given",
+            "TypeError: macro() missing 1 required positional argument: 'who'",
+            "TypeError: f() got an unexpected keyword argument 'x'",
         ],
     )
     def test_genuine_errors(self, message: str) -> None:
         assert is_genuine_error(message)
+
+    def test_undefined_name_depends_on_stubs_and_kind(self) -> None:
+        message = "UndefinedError: 'trgger' is undefined"
+        automation = TemplateRef("a.yaml", "p", "{{ trgger.x }}", {"trigger": {}}, "automation")
+        assert is_genuine_error(message, automation)
+        script = TemplateRef("s.yaml", "p", "{{ trgger.x }}", {}, "script")
+        assert not is_genuine_error(message, script)
+        stubbed = TemplateRef("a.yaml", "p", "{{ trgger.x }}", {"trgger": {}}, "automation")
+        assert not is_genuine_error(message, stubbed)
 
     @pytest.mark.parametrize(
         "message",
@@ -294,6 +350,18 @@ class TestRenderErrors:
         assert not is_genuine_error(message)
 
 
+HA_GLOBALS = {"states", "now", "is_state", "state_attr", "namespace", "dict", "as_timestamp"}
+_PROBE = re.compile(r"'(\w+)': \w+ is defined")
+
+
+def answer_probe(template: str) -> tuple[bool, str] | None:
+    """Answer a `{{ {'n': n is defined, ...} | tojson }}` probe as HA would."""
+    if not template.endswith("| tojson }}"):
+        return None
+    names = _PROBE.findall(template)
+    return True, json.dumps({name: name in HA_GLOBALS for name in names})
+
+
 class _FakeRenderer:
     def __init__(self, results: dict[str, tuple[bool, str]]) -> None:
         self.results = results
@@ -304,6 +372,9 @@ class _FakeRenderer:
     async def validate_template(
         self, template: str, variables: dict[str, Any] | None = None
     ) -> tuple[bool, str]:
+        probe = answer_probe(template)
+        if probe:
+            return probe
         self.calls.append((template, variables))
         self.active += 1
         self.max_active = max(self.max_active, self.active)
@@ -337,6 +408,31 @@ class TestRenderTemplates:
         assert errors == [("f.yaml:a", "TemplateAssertionError: No filter named 'nosuch'.")]
         assert warnings == [("f.yaml:b", "UndefinedError: 'dict object' has no attribute 'y'")]
         assert ("{{ x | nosuch }}", {"x": 1}) in renderer.calls
+
+    def test_undefined_names_are_errors_except_in_scripts(self) -> None:
+        renderer = _FakeRenderer({})
+        refs = [
+            TemplateRef("a.yaml", "a", "{{ whoo }}", {}, "automation"),
+            TemplateRef(
+                "a.yaml", "b", "{{ trgger.to_state.state }}", {"trigger": {}}, "automation"
+            ),
+            TemplateRef("a.yaml", "c", "{{ state_atr('x', 'y') }}", {}, "automation"),
+            TemplateRef("d.yaml", "d", "{% if whoo == 'Douwe' %}x{% endif %}", {}, "dashboard"),
+            TemplateRef("a.yaml", "e", "{{ states('x') }} {{ trigger.id }}", {"trigger": {}}),
+            TemplateRef("s.yaml", "f", "{{ passed_in }}", {}, "script"),
+        ]
+        errors, warnings = asyncio.run(render_templates(renderer, refs))
+        assert [location for location, _ in errors] == [
+            "a.yaml:a",
+            "a.yaml:b",
+            "a.yaml:c",
+            "d.yaml:d",
+        ]
+        assert "'trgger' undefined" in errors[1][1]
+        assert [location for location, _ in warnings] == ["s.yaml:f"]
+        # Templates with an unknown name aren't rendered as well; the script one is
+        rendered = [template for template, _ in renderer.calls]
+        assert rendered == ["{{ states('x') }} {{ trigger.id }}", "{{ passed_in }}"]
 
     def test_renders_in_parallel_with_a_limit(self) -> None:
         renderer = _FakeRenderer({})
@@ -404,6 +500,37 @@ class TestValidateCommand:
         assert result.exit_code == 1, result.output
         assert "daily.yaml" in result.output
         assert "Checked 2 files" in result.output
+
+    @pytest.mark.parametrize(
+        "path", ["automations/nonexist.yaml", "helpers/nonexist/", "dashboards/nope/"]
+    )
+    def test_path_matching_nothing_fails(self, in_sync_dir: Path, path: str) -> None:
+        _write(in_sync_dir / "automations/a.yaml", {"id": "a", "alias": "a"})
+        result = runner.invoke(app, ["validate", path])
+        assert result.exit_code == 1, result.output
+        assert "No files to validate at this path" in result.output
+
+    def test_no_warnings_hides_them(self, in_sync_dir: Path) -> None:
+        _write(in_sync_dir / "automations/a.yaml", "")
+        result = runner.invoke(app, ["validate", "automations/"])
+        assert result.exit_code == 0, result.output
+        assert "Empty file" in result.output
+        result = runner.invoke(app, ["validate", "automations/", "--no-warnings"])
+        assert result.exit_code == 0, result.output
+        assert "Empty file" not in result.output
+        assert "1 warning(s) (hidden)" in result.output
+
+    def test_warnings_before_errors(self, in_sync_dir: Path) -> None:
+        _write(in_sync_dir / "automations/a.yaml", "")
+        _write(in_sync_dir / "automations/b.yaml", {"id": "b"})
+        result = runner.invoke(app, ["validate", "automations/"])
+        assert result.exit_code == 1, result.output
+        out = result.output
+        assert (
+            out.index("Empty file")
+            < out.index("Missing required field")
+            < out.index("1 error(s), 1 warning(s)")
+        )
 
     def test_template_visibility_on_dashboard(self, in_sync_dir: Path) -> None:
         _write(
@@ -473,7 +600,7 @@ class TestValidateCommand:
             {
                 "id": "a",
                 "alias": "A",
-                "actions": [{"data": {"m": "{{ x.y.z }}", "n": "{{ 1 | nosuch }}"}}],
+                "actions": [{"data": {"m": "{{ trigger.y.z }}", "n": "{{ 1 | nosuch }}"}}],
             },
         )
         client = MagicMock()
@@ -483,6 +610,8 @@ class TestValidateCommand:
         async def validate_template(
             template: str, variables: dict[str, Any] | None = None
         ) -> tuple[bool, str]:
+            if probe := answer_probe(template):
+                return probe
             if "nosuch" in template:
                 return False, "TemplateAssertionError: No filter named 'nosuch'."
             return False, "UndefinedError: 'dict object' has no attribute 'y'"
@@ -500,7 +629,7 @@ class TestValidateCommand:
         # Only the warning left: exit 0
         _write(
             in_sync_dir / "automations/a.yaml",
-            {"id": "a", "alias": "A", "actions": [{"data": {"m": "{{ x.y.z }}"}}]},
+            {"id": "a", "alias": "A", "actions": [{"data": {"m": "{{ trigger.y.z }}"}}]},
         )
         with patch("ha_sync.cli.HAClient", return_value=client):
             result = runner.invoke(app, ["validate", "automations/", "-t", "-a"])

@@ -2,6 +2,7 @@
 
 import asyncio
 import shutil
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,7 +41,7 @@ from ha_sync.validation import (
     TemplateRef,
     collect_templates,
     config_entry_helper_errors,
-    find_template_visibility,
+    find_template_conditions,
     render_templates,
     template_syntax_error,
 )
@@ -54,7 +55,8 @@ app = typer.Typer(
     help="Sync Home Assistant UI config to/from local YAML files.",
     no_args_is_help=True,
 )
-console = Console()
+# Off a terminal (an agent, a pipe), don't wrap at 80 columns: one finding per line
+console = Console(soft_wrap=not sys.stdout.isatty())
 
 
 # (syncer, remote changes, conflicts, remote to pull from, local files not in HA)
@@ -375,10 +377,14 @@ def validate(
             help="Only check templates from changed files (default) or all templates",
         ),
     ] = True,
+    show_warnings: Annotated[
+        bool,
+        typer.Option("--warnings/--no-warnings", help="List warnings (they never fail)"),
+    ] = True,
 ) -> None:
     """Validate local YAML files for errors."""
     with logfire.span("ha-sync validate", paths=paths):
-        _validate_impl(paths, check_templates, check_config, diff_only)
+        _validate_impl(paths, check_templates, check_config, diff_only, show_warnings)
 
 
 def _validate_impl(
@@ -386,6 +392,7 @@ def _validate_impl(
     check_templates: bool,
     check_config: bool,
     diff_only: bool,
+    show_warnings: bool = True,
 ) -> None:
     """Implementation of validate command."""
 
@@ -408,6 +415,7 @@ def _validate_impl(
     path_filters = [Path(p).as_posix() for p in paths or []]
     if "." in path_filters:
         path_filters = []
+    matched_filters: set[str] = set()
 
     # Get changed files if diff_only mode
     changed_files: set[str] = set()
@@ -462,10 +470,9 @@ def _validate_impl(
 
     def check_dashboard_view(data: dict[str, Any]) -> list[str]:
         return [
-            f"{location}: 'condition: template' in visibility is not supported by the "
-            "frontend and blanks the whole view; use a template binary sensor and "
-            "'condition: state'"
-            for location in find_template_visibility(data)
+            f"{location}: 'condition: template' is not a frontend condition (in visibility "
+            "it blanks the whole view); use a template binary sensor and 'condition: state'"
+            for location in find_template_conditions(data)
         ]
 
     console.print("[bold]Validating local files...[/bold]\n")
@@ -475,10 +482,13 @@ def _validate_impl(
         if not path_filters:
             return True
         rel = Path(relative_path(file_path)).as_posix()
-        return any(
-            rel == f or rel.startswith(f + "/") or file_path.as_posix().endswith("/" + f)
+        matches = {
+            f
             for f in path_filters
-        )
+            if rel == f or rel.startswith(f + "/") or file_path.as_posix().endswith("/" + f)
+        }
+        matched_filters.update(matches)
+        return bool(matches)
 
     # Validate automations
     if AutomationSyncer in syncer_classes:
@@ -548,18 +558,10 @@ def _validate_impl(
             if should_validate_file(yaml_file):
                 validate_yaml_file(yaml_file, "helper", check=config_entry_helper_errors)
 
-    # Report local validation results
-    if errors:
-        console.print("[red]Local validation errors:[/red]")
-        for file_path, error in errors:
-            console.print(f"  [red]✗[/red] {file_path}: {error}")
-        console.print()
-
-    if warnings:
-        console.print("[yellow]Warnings:[/yellow]")
-        for file_path, warning in warnings:
-            console.print(f"  [yellow]![/yellow] {file_path}: {warning}")
-        console.print()
+    # A path that matched nothing is a typo, not a clean bill of health
+    for path, path_filter in zip(paths or [], path_filters, strict=False):
+        if path_filter not in matched_filters:
+            errors.append((path, "No files to validate at this path"))
 
     # Validate templates against HA if requested
     template_errors: list[tuple[str, str]] = []
@@ -593,21 +595,6 @@ def _validate_impl(
                     _validate_templates(config, templates_to_check)
                 )
                 templates_checked = count
-            if template_warnings:
-                console.print(
-                    "[yellow]Template warnings[/yellow] [dim](rendered with stub variables, so "
-                    "runtime failures may not happen for real)[/dim]"
-                )
-                for location, warning in template_warnings:
-                    console.print(f"  [yellow]![/yellow] {location}: {warning}")
-                console.print()
-            if template_errors:
-                console.print("[red]Template errors:[/red]")
-                for location, error in template_errors:
-                    console.print(f"  [red]✗[/red] {location}: {error}")
-                console.print()
-            elif templates_checked:
-                console.print(f"[green]✓[/green] No template errors in {templates_checked}")
 
     # Check HA config if requested
     if check_config and config.url and config.token:
@@ -622,19 +609,34 @@ def _validate_impl(
         except Exception as e:
             console.print(f"[red]Could not check HA config:[/red] {e}")
 
-    # Summary
-    total_errors = len(errors) + len(template_errors)
-    total_warnings = len(warnings) + len(template_warnings)
-    console.print(f"\n[bold]Checked {files_checked} files[/bold]")
+    # Report: warnings first, errors last, then the summary
+    all_warnings = warnings + template_warnings
+    all_errors = errors + template_errors
+    if all_warnings and show_warnings:
+        console.print("\n[yellow]Warnings:[/yellow]")
+        if template_warnings:
+            console.print(
+                "[dim]Template warnings come from rendering with stub variables, so the "
+                "failure may never happen for real.[/dim]"
+            )
+        for location, warning in all_warnings:
+            console.print(f"  [yellow]![/yellow] {location}: {warning}")
+    if all_errors:
+        console.print("\n[red]Errors:[/red]")
+        for location, error in all_errors:
+            console.print(f"  [red]✗[/red] {location}: {error}")
+
+    summary = f"Checked {files_checked} files"
     if templates_checked:
-        console.print(f"[bold]Rendered {templates_checked} templates against HA[/bold]")
-    if total_errors:
-        console.print(f"[red]{total_errors} error(s)[/red]")
-    if total_warnings:
-        console.print(f"[yellow]{total_warnings} warning(s)[/yellow]")
-    if total_errors:
+        summary += f", rendered {templates_checked} templates against HA"
+    summary += f": {len(all_errors)} error(s), {len(all_warnings)} warning(s)"
+    if all_warnings and not show_warnings:
+        summary += " (hidden)"
+    color = "red" if all_errors else "yellow" if all_warnings else "green"
+    console.print(f"\n[bold {color}]{summary}[/bold {color}]")
+    if all_errors:
         raise typer.Exit(1)
-    if not total_warnings:
+    if not all_warnings:
         console.print("[green]All files valid[/green]")
 
 
