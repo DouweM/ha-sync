@@ -41,14 +41,7 @@ class SceneSyncer(SimpleEntitySyncer):
     async def get_remote_entities(self) -> dict[str, dict[str, Any]]:
         """Get all scenes from Home Assistant."""
         scene_ids = await self.client.get_scenes()
-        result: dict[str, dict[str, Any]] = {}
-
-        for scene_id in scene_ids:
-            config = await self.client.get_scene_config(scene_id)
-            if config:
-                result[scene_id] = config
-
-        return result
+        return await self._read_configs(scene_ids, self.client.get_scene_config)
 
     async def save_remote(self, entity_id: str, config: dict[str, Any]) -> None:
         """Save scene to Home Assistant."""

@@ -15,7 +15,7 @@ import logfire
 import yaml
 from rich.console import Console
 
-from ha_sync.client import HAClient
+from ha_sync.client import HAClient, read_config_entry_helpers
 from ha_sync.config import SyncConfig
 from ha_sync.models import (
     BaseEntityModel,
@@ -35,6 +35,7 @@ from .base import (
     BaseSyncer,
     DiffItem,
     SyncResult,
+    refuse_duplicate_entry,
     rename_config_entry_helper,
     report_placement_error,
     report_placements,
@@ -233,25 +234,24 @@ class ConfigEntrySyncer(BaseSyncer):
         self._entity_registry_cache = None
 
     async def _get_helpers(self) -> list[dict[str, Any]]:
-        """Get all helpers of this domain from Home Assistant."""
-        entries = await self.client.get_config_entries(self.domain)
-        result = []
-        for entry in entries:
-            try:
-                config = await self.client.get_config_entry_options(entry["entry_id"])
-                config["name"] = entry.get("title", "")
+        """Get all helpers of this domain from Home Assistant.
 
-                # Fetch entity_id from entity registry
-                entity_entries = await self._get_entity_registry_for_entry(entry["entry_id"])
-                # Several entities (a utility_meter with tariffs): the primary one.
-                primary = self._primary_entity(entity_entries, entry["entry_id"])
-                if primary:
-                    config["id"] = primary.get("entity_id")
-
-                result.append(config)
-            except Exception:
-                pass
+        A helper that can't be read raises RemoteReadError (see
+        read_config_entry_helpers) instead of going missing.
+        """
+        result = await read_config_entry_helpers(self.client, self.domain, self._remote_ids)
+        for config in result:
+            # Fetch entity_id from entity registry
+            entity_entries = await self._get_entity_registry_for_entry(config["entry_id"])
+            # Several entities (a utility_meter with tariffs): the primary one.
+            primary = self._primary_entity(entity_entries, config["entry_id"])
+            if primary:
+                config["id"] = primary.get("entity_id")
         return result
+
+    def _ids_in_data(self, path: Path, data: dict[str, Any]) -> set[str] | None:
+        entry_id = data.get("entry_id")
+        return {entry_id} if entry_id else None
 
     def _primary_entity(
         self, entity_entries: list[dict[str, Any]], entry_id: str
@@ -443,7 +443,7 @@ class ConfigEntrySyncer(BaseSyncer):
 
         if sync_deletions:
             for entry_id, local_data in local.items():
-                if entry_id not in remote:
+                if entry_id not in remote and self._was_read(entry_id):
                     filename = local_data.get("_filename")
                     if filename:
                         file_path = self.local_path / filename
@@ -456,7 +456,7 @@ class ConfigEntrySyncer(BaseSyncer):
                                 console.print(f"  [red]Deleted[/red] {rel_path}")
                             result.deleted.append(entry_id)
         else:
-            orphaned = [eid for eid in local if eid not in remote]
+            orphaned = [eid for eid in local if eid not in remote and self._was_read(eid)]
             if orphaned and report_orphans:
                 console.print(
                     f"  [dim]{len(orphaned)} local file(s) not in HA "
@@ -484,6 +484,7 @@ class ConfigEntrySyncer(BaseSyncer):
                        the actual push matches the diff that was shown to the user.
         """
         result = SyncResult(created=[], updated=[], deleted=[], renamed=[], errors=[])
+        self._remote_ids = None  # push decides on everything (see limit_remote_to_files)
 
         # Invalidate entity registry cache for fresh data
         self._invalidate_entity_registry_cache()
@@ -587,6 +588,7 @@ class ConfigEntrySyncer(BaseSyncer):
                     # A changed `id` moves the file too.
                     follow.append(HelperFile(entry_id, entry_id, data, current_filename))
                 else:
+                    await refuse_duplicate_entry(self.client, entry_id)
                     if dry_run:
                         console.print(f"  [cyan]Would create[/cyan] {rel_path}")
                         result.created.append(entry_id)

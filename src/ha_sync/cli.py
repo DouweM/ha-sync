@@ -287,6 +287,8 @@ async def get_syncers_for_paths(
         if key in syncer_has_no_filter:
             result.append((syncer, None))
         else:
+            # Files named one by one: read only what they hold from HA.
+            syncer.limit_remote_to_files(syncer_filters[key])
             result.append((syncer, syncer_filters[key]))
 
     return result
@@ -703,7 +705,7 @@ async def _get_diff_items(config: SyncConfig, paths: list[str] | None) -> list[D
     async with HAClient(config.url, config.token) as client:
         syncers_with_filters = await get_syncers_for_paths(client, config, paths)
         for syncer, file_filters in syncers_with_filters:
-            syncer_items = await syncer.diff()
+            syncer_items = _read_items(syncer, await syncer.diff())
             # Filter items if file_filters is set
             if file_filters:
                 syncer_items = [
@@ -1301,6 +1303,7 @@ def _orphan_count(
         1
         for entity_id in local
         if entity_id not in remote
+        and syncer.was_read(entity_id)
         and entity_id not in (exclude or set())
         and (
             not file_filters
@@ -1342,7 +1345,9 @@ async def _pull_two_way(
             if plan:
                 rename_plans.append(plan)
             remote = await syncer.get_remote_entities()
-            items = _pull_items(await syncer.diff(remote=remote), sync_deletions)
+            items = _pull_items(
+                _read_items(syncer, await syncer.diff(remote=remote)), sync_deletions
+            )
             if file_filters:
                 items = _filter_diff_items(items, file_filters, targets)
             pulls.append((syncer, file_filters, items, remote, targets))
@@ -1513,7 +1518,7 @@ async def _get_push_diff(
             if plan:
                 plans.append(plan)
 
-            syncer_items = await syncer.diff()
+            syncer_items = _read_items(syncer, await syncer.diff())
 
             # Filter based on what push would actually do
             push_items = []
@@ -1616,7 +1621,7 @@ async def _diff_two_way(config: SyncConfig, paths: list[str] | None) -> None:
         all_items: list[tuple[str, DiffItem]] = []
 
         for syncer, file_filters in syncers_with_filters:
-            items = await syncer.diff()
+            items = _read_items(syncer, await syncer.diff())
             if file_filters:
                 targets, _ = _plan_renames(syncer, file_filters)
                 items = _filter_diff_items(items, file_filters, targets)
@@ -1818,7 +1823,36 @@ def _get_file_path_fn(
     return fp
 
 
+def _read_items[T: (DiffItem, ThreeWayDiffItem)](syncer: BaseSyncer, items: list[T]) -> list[T]:
+    """Only the items about entities the syncer read from HA.
+
+    A read limited to the files a filter names (limit_remote_to_files) leaves
+    everything else out of the remote side. Such an entity isn't missing from
+    HA, so no item about it means anything: without this, a file the rename
+    pass moves into a filtered path reads as deleted in HA, and pull deletes it.
+    """
+    return [item for item in items if syncer.was_read(item.entity_id)]
+
+
 def _compute_syncer_three_way(
+    syncer: BaseSyncer,
+    base: dict[str, dict[str, Any]],
+    local: dict[str, dict[str, Any]],
+    remote: dict[str, dict[str, Any]],
+) -> tuple[ThreeWayDiffResult, dict[str, dict[str, Any]]]:
+    """Compute a three-way diff for a syncer, about the entities it read (see _read_items)."""
+    result, merged = _compute_syncer_three_way_all(syncer, base, local, remote)
+    return (
+        ThreeWayDiffResult(
+            local_only=_read_items(syncer, result.local_only),
+            remote_only=_read_items(syncer, result.remote_only),
+            conflicts=_read_items(syncer, result.conflicts),
+        ),
+        merged,
+    )
+
+
+def _compute_syncer_three_way_all(
     syncer: BaseSyncer,
     base: dict[str, dict[str, Any]],
     local: dict[str, dict[str, Any]],
@@ -1961,6 +1995,15 @@ def _print_yaml_diff(
 ) -> None:
     """Print a unified diff between two YAML representations."""
     import difflib
+
+    # Only what differs: no bookkeeping (`_filename`), and keys the two sides
+    # merely order differently shown in the same order.
+    from_data = {k: v for k, v in from_data.items() if not k.startswith("_")}
+    to_data = {k: v for k, v in to_data.items() if not k.startswith("_")}
+    to_data = {
+        **{k: to_data[k] for k in from_data if k in to_data},
+        **{k: v for k, v in to_data.items() if k not in from_data},
+    }
 
     from_yaml = dump_yaml(from_data).splitlines(keepends=True)
     to_yaml = dump_yaml(to_data).splitlines(keepends=True)

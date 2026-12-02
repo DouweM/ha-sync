@@ -1,7 +1,8 @@
 """Base class for entity syncers."""
 
+import os
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
@@ -10,7 +11,7 @@ import logfire
 import yaml
 from rich.console import Console
 
-from ha_sync.client import HAClient
+from ha_sync.client import HAClient, read_all
 from ha_sync.config import SyncConfig
 from ha_sync.models import BaseEntityModel
 from ha_sync.utils import (
@@ -69,6 +70,38 @@ class DiffItem:
     file_path: str | None = None  # Relative file path for display
 
 
+def file_owners(
+    directory: Path, id_of: Callable[[Path, dict[str, Any] | None], str | None]
+) -> dict[str, str | None]:
+    """Who owns each YAML file in a directory: filename -> the id in it (None if unreadable)."""
+    owners: dict[str, str | None] = {}
+    if directory.exists():
+        for yaml_file in directory.glob("*.yaml"):
+            data = load_yaml(yaml_file)
+            owners[yaml_file.name] = id_of(yaml_file, data if isinstance(data, dict) else None)
+    return owners
+
+
+def claim_filename(owners: dict[str, str | None], filename: str, entity_id: str) -> str:
+    """A filename for a newly pulled entity that is not another entity's file.
+
+    Names derived from a name or alias collide: a new UI automation called
+    "Door" slugs to the door.yaml another automation already lives in, and
+    writing there replaces that file. Any file on disk (or handed out earlier
+    in the same pull) that holds a different id is taken; then the entity gets
+    `{stem}-{id}.yaml`, the same fallback the name-derived scheme has always
+    used. The claimed name is recorded in `owners`.
+    """
+    candidate = filename
+    stem = filename.removesuffix(".yaml")
+    n = 1
+    while candidate in owners and owners[candidate] != entity_id:
+        candidate = f"{stem}-{entity_id}.yaml" if n == 1 else f"{stem}-{entity_id}-{n}.yaml"
+        n += 1
+    owners[candidate] = entity_id
+    return candidate
+
+
 class BaseSyncer(ABC):
     """Base class for entity syncers."""
 
@@ -77,6 +110,90 @@ class BaseSyncer(ABC):
     def __init__(self, client: HAClient, config: SyncConfig) -> None:
         self.client = client
         self.config = config
+        # Ids a file filter names (see limit_remote_to_files); None reads all.
+        self._remote_ids: set[str] | None = None
+
+    def limit_remote_to_files(self, files: list[Path] | None) -> None:
+        """Read only the entities these local files hold, when that can be told.
+
+        `diff automations/door.yaml` needs one automation, not all of them.
+        Applies only when every filter is an existing YAML file this syncer
+        can name the remote ids of (see _ids_in_file); otherwise everything
+        is read. A file's earlier ids are read too (see previous_ids): with
+        `id: a` changed to `id: a2`, HA still has `a`, and a rename is only
+        seen as one if `a` was read.
+
+        Entities left unread show up as missing from HA, so nothing may act
+        on their absence: the CLI drops every item whose id wasn't read (see
+        was_read), pull's --sync-deletions sweep skips them, and push reads
+        everything again (push(force=True) would otherwise create every
+        unread one anew).
+        """
+        self._remote_ids = None
+        if not files:
+            return
+        ids: set[str] = set()
+        for path in files:
+            found = self._ids_in_file(path) if path.suffix == ".yaml" and path.is_file() else None
+            if not found:
+                return
+            ids |= found | self.previous_ids(path)
+        self._remote_ids = ids
+
+    def _ids_in_data(self, path: Path, data: dict[str, Any]) -> set[str] | None:
+        """The remote ids a file's content stands for; None if this syncer can't tell."""
+        return None
+
+    def _ids_in_file(self, path: Path) -> set[str] | None:
+        """The remote ids a local file stands for now (see _ids_in_data)."""
+        data = load_yaml(path)
+        return self._ids_in_data(path, data) if isinstance(data, dict) else None
+
+    def previous_ids(self, path: Path) -> set[str]:
+        """Ids a local file stood for before it was edited, so a filtered read includes them.
+
+        This is the file's version at git HEAD. Extend it (override, calling
+        super) to add ids known some other way, such as recorded state.
+        """
+        if not self._can_read_base():
+            return set()
+        rel = os.path.relpath(path) if path.is_absolute() else str(path)
+        content = git_read_file(rel)
+        if not content:
+            return set()
+        try:
+            data = yaml.safe_load(content)
+        except yaml.YAMLError:
+            return set()
+        return (self._ids_in_data(path, data) or set()) if isinstance(data, dict) else set()
+
+    def _was_read(self, remote_id: str) -> bool:
+        """Whether get_remote_entities read this id (see limit_remote_to_files)."""
+        return self._remote_ids is None or remote_id in self._remote_ids
+
+    def was_read(self, key: str) -> bool:
+        """Whether the entity a diff item or local/remote key names was read from HA.
+
+        An entity that wasn't (see limit_remote_to_files) is missing from
+        the remote side without being missing from HA, so nothing may be
+        decided about it: the CLI drops its diff items.
+        """
+        return self._was_read(key)
+
+    async def _read_configs(
+        self, ids: list[str], read: Callable[[str], Awaitable[dict[str, Any]]]
+    ) -> dict[str, dict[str, Any]]:
+        """Read each id's config concurrently (see read_all).
+
+        Only the ids a file filter names (limit_remote_to_files). A read that
+        still fails after retries raises RemoteReadError, since a config
+        missing from the result reads as deleted in HA. A config HA answers
+        404 for ({}: listed in the registry, but defined in YAML rather than
+        editable) is left out, as before.
+        """
+        wanted = [i for i in ids if self._was_read(i)]
+        results = await read_all(f"{self.entity_type} config(s)", read, wanted)
+        return {entity_id: config for entity_id, config in results if config}
 
     @property
     @abstractmethod
@@ -184,6 +301,18 @@ class SimpleEntitySyncer(BaseSyncer):
         """Remove internal metadata from config."""
         return {k: v for k, v in config.items() if not k.startswith("_")}
 
+    @staticmethod
+    def _id_in(path: Path, data: dict[str, Any] | None) -> str | None:
+        """The id a local file holds, the way get_local_entities reads it."""
+        if data is None:
+            return None
+        return data.get("id", id_from_filename(path))
+
+    def _ids_in_data(self, path: Path, data: dict[str, Any]) -> set[str] | None:
+        # The file's own name too: a renamed file (name old, id new) is
+        # compared with the old id in HA.
+        return {data.get("id", id_from_filename(path)), id_from_filename(path)}
+
     def ensure_id_in_config(self, entity_id: str, config: dict[str, Any]) -> dict[str, Any]:
         """Ensure ID is present in config."""
         if "id" not in config:
@@ -276,16 +405,20 @@ class SimpleEntitySyncer(BaseSyncer):
             if remote is None:
                 remote = await self.get_remote_entities()
             local = self.get_local_entities()
+            owners = file_owners(self.local_path, self._id_in)
 
             for entity_id, config in remote.items():
                 config = self.ensure_id_in_config(entity_id, config)
                 ordered = self.normalize(config)
                 # Keep the existing local filename when updating; only derive a
-                # new name from the config for entities we haven't pulled before.
+                # new name from the config for entities we haven't pulled before,
+                # and never one another entity's file has (see claim_filename).
                 if entity_id in local and "_filename" in local[entity_id]:
                     filename = local[entity_id]["_filename"]
                 else:
-                    filename = self.get_filename(entity_id, config)
+                    filename = claim_filename(
+                        owners, self.get_filename(entity_id, config), entity_id
+                    )
                 file_path = self.local_path / filename
                 rel_path = relative_path(file_path)
 
@@ -309,7 +442,7 @@ class SimpleEntitySyncer(BaseSyncer):
 
             if sync_deletions:
                 for entity_id, local_data in local.items():
-                    if entity_id not in remote:
+                    if entity_id not in remote and self._was_read(entity_id):
                         filename = local_data.get(
                             "_filename", self.get_filename(entity_id, local_data)
                         )
@@ -323,7 +456,7 @@ class SimpleEntitySyncer(BaseSyncer):
                                 console.print(f"  [red]Deleted[/red] {rel_path}")
                             result.deleted.append(entity_id)
             else:
-                orphaned = [eid for eid in local if eid not in remote]
+                orphaned = [eid for eid in local if eid not in remote and self._was_read(eid)]
                 if orphaned and report_orphans:
                     console.print(
                         f"  [dim]{len(orphaned)} local file(s) not in HA "
@@ -358,6 +491,7 @@ class SimpleEntitySyncer(BaseSyncer):
             "Push {entity_type}s", entity_type=self.entity_type, force=force, dry_run=dry_run
         ):
             result = SyncResult(created=[], updated=[], deleted=[], renamed=[], errors=[])
+            self._remote_ids = None  # push decides on everything (see limit_remote_to_files)
 
             local = self.get_local_entities()
 
@@ -407,9 +541,12 @@ class SimpleEntitySyncer(BaseSyncer):
                     # Clean config and exclude 'id' - it's already in the URL path
                     push_config = {k: v for k, v in self.clean_config(config).items() if k != "id"}
 
-                    # Delete old and create new
-                    await self.delete_remote(old_id)
+                    # Create the new one before deleting the old: if the create
+                    # fails, nothing is lost. If the delete then fails, both
+                    # exist and the file keeps its old name, so the next push
+                    # sees the same rename and retries the delete.
                     await self.save_remote(new_id, push_config)
+                    await self.delete_remote(old_id)
 
                     # Rename local file
                     old_file.rename(new_file)
@@ -664,6 +801,22 @@ def report_placement_error(
             result.errors.append((p.key, str(error)))
 
 
+async def refuse_duplicate_entry(client: HAClient, entry_id: str | None) -> None:
+    """Raise if a helper about to be created already has its config entry in HA.
+
+    Creating is right for a file whose entry HA doesn't have. A file whose
+    entry_id HA does have only looks new because that entry wasn't read, and
+    creating it would leave two helpers doing the same thing.
+    """
+    if not entry_id:
+        return
+    if any(e.get("entry_id") == entry_id for e in await client.get_config_entries()):
+        raise ValueError(
+            f"config entry {entry_id} exists in Home Assistant but was not read; "
+            "not creating a duplicate"
+        )
+
+
 async def rename_config_entry_helper(
     client: HAClient,
     entry_id: str,
@@ -775,9 +928,17 @@ class ConfigEntryBasedSyncer(BaseSyncer):
         ...
 
     @abstractmethod
-    async def _get_remote_helpers(self) -> list[dict[str, Any]]:
-        """Fetch all helpers of this type from Home Assistant."""
+    async def _get_remote_helpers(self, entry_ids: set[str] | None = None) -> list[dict[str, Any]]:
+        """Fetch all helpers of this type from Home Assistant (or only these entries)."""
         ...
+
+    def _ids_in_data(self, path: Path, data: dict[str, Any]) -> set[str] | None:
+        entry_id = data.get("entry_id")
+        return {entry_id} if entry_id else None
+
+    def was_read(self, key: str) -> bool:
+        # Keys are `subtype/entry_id`; reads are limited by entry_id.
+        return self._was_read(key.split("/")[-1])
 
     @abstractmethod
     async def _create_helper(self, subtype: str, config: dict[str, Any]) -> str:
@@ -929,7 +1090,7 @@ class ConfigEntryBasedSyncer(BaseSyncer):
         with logfire.span(f"Fetch remote {self.entity_type}s", entity_type=self.entity_type):
             result: dict[str, dict[str, Any]] = {}
 
-            helpers = await self._get_remote_helpers()
+            helpers = await self._get_remote_helpers(self._remote_ids)
             entity_types = self._get_entity_types()
             helper_type_name = self._get_helper_type_name()
 
@@ -1104,7 +1265,7 @@ class ConfigEntryBasedSyncer(BaseSyncer):
             # Delete local files that don't exist in remote
             if sync_deletions:
                 for full_id, local_data in local.items():
-                    if full_id not in remote:
+                    if full_id not in remote and self.was_read(full_id):
                         subtype = local_data["subtype"]
                         filename = local_data.get("_filename")
                         if filename:
@@ -1119,7 +1280,7 @@ class ConfigEntryBasedSyncer(BaseSyncer):
                                 result.deleted.append(full_id)
             else:
                 # Warn about local files without remote counterpart
-                orphaned = [fid for fid in local if fid not in remote]
+                orphaned = [fid for fid in local if fid not in remote and self.was_read(fid)]
                 if orphaned and report_orphans:
                     console.print(
                         f"  [dim]{len(orphaned)} local file(s) not in HA "
@@ -1145,6 +1306,7 @@ class ConfigEntryBasedSyncer(BaseSyncer):
             dry_run=dry_run,
         ):
             result = SyncResult(created=[], updated=[], deleted=[], renamed=[], errors=[])
+            self._remote_ids = None  # push decides on everything (see limit_remote_to_files)
 
             # Invalidate entity registry cache for fresh data
             self._invalidate_entity_registry_cache()
@@ -1253,6 +1415,7 @@ class ConfigEntryBasedSyncer(BaseSyncer):
                                 HelperFile(full_id, entry_id, data, current_filename)
                             )
                     else:
+                        await refuse_duplicate_entry(self.client, entry_id)
                         if dry_run:
                             console.print(f"  [cyan]Would create[/cyan] {rel_path}")
                             result.created.append(full_id)

@@ -38,9 +38,9 @@ class TemplateSyncer(ConfigEntryBasedSyncer):
         """Get the display name for this helper type."""
         return "template"
 
-    async def _get_remote_helpers(self) -> list[dict[str, Any]]:
+    async def _get_remote_helpers(self, entry_ids: set[str] | None = None) -> list[dict[str, Any]]:
         """Fetch all template helpers from Home Assistant."""
-        return await self.client.get_template_helpers()
+        return await self.client.get_template_helpers(entry_ids)
 
     async def _create_helper(self, subtype: str, config: dict[str, Any]) -> str:
         """Create a template helper in HA. Returns the new entry_id."""

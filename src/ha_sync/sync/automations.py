@@ -19,7 +19,7 @@ from ha_sync.utils import (
     relative_path,
 )
 
-from .base import BaseSyncer, DiffItem, SyncResult
+from .base import BaseSyncer, DiffItem, SyncResult, claim_filename, file_owners
 
 console = Console()
 
@@ -37,18 +37,61 @@ class AutomationSyncer(BaseSyncer):
         return self.config.automations_path
 
     async def get_remote_entities(self) -> dict[str, dict[str, Any]]:
-        """Get all automations from Home Assistant."""
+        """Get all automations from Home Assistant.
+
+        The REST config endpoint is the authority (it reads automations.yaml,
+        and 404s automations defined elsewhere, which ha-sync leaves alone),
+        but it costs HA 100-200 ms per automation, mostly one at a time. So the
+        loaded configs are fetched over the WebSocket first (milliseconds for
+        all of them), and one that is identical to its local file is taken as
+        read: an automation identical to the file ha-sync wrote for it came
+        from automations.yaml. Everything else (new, changed, not loaded) is
+        read over REST, as before. In the usual diff that leaves only what
+        changed for REST.
+        """
         with logfire.span("Fetch remote automations"):
-            automation_ids = await self.client.get_automations()
-            result: dict[str, dict[str, Any]] = {}
-
-            for auto_id in automation_ids:
-                config = await self.client.get_automation_config(auto_id)
-                if config:
-                    result[auto_id] = config
-
-            logfire.info("Found {count} automations", count=len(result))
+            automation_ids = [i for i in await self.client.get_automations() if self._was_read(i)]
+            live = await self.client.get_automation_live_configs(automation_ids)
+            local = self.get_local_entities()
+            unchanged = {
+                auto_id
+                for auto_id, config in live.items()
+                if auto_id in local and self._same(auto_id, config, local[auto_id])
+            }
+            read = await self._read_configs(
+                [i for i in automation_ids if i not in unchanged],
+                self.client.get_automation_config,
+            )
+            result = {
+                auto_id: live[auto_id] if auto_id in unchanged else read[auto_id]
+                for auto_id in automation_ids
+                if auto_id in unchanged or auto_id in read
+            }
+            logfire.info(
+                "Found {count} automations ({rest} read over REST)",
+                count=len(result),
+                rest=len(automation_ids) - len(unchanged),
+            )
             return result
+
+    @staticmethod
+    def _same(auto_id: str, remote: dict[str, Any], local: dict[str, Any]) -> bool:
+        """Whether a remote config and a local file say the same (as diff compares them)."""
+        try:
+            return Automation.normalize({"id": auto_id, **remote}) == Automation.normalize(
+                {k: v for k, v in local.items() if not k.startswith("_")}
+            )
+        except Exception:
+            return False
+
+    def _ids_in_data(self, path: Path, data: dict[str, Any]) -> set[str] | None:
+        auto_id = data.get("id")
+        return {auto_id} if auto_id else None
+
+    @staticmethod
+    def _id_in(path: Path, data: dict[str, Any] | None) -> str | None:
+        """The id a local file holds (automations take it only from the content)."""
+        return data.get("id") if data else None
 
     def get_local_entities(self) -> dict[str, dict[str, Any]]:
         """Get all local automation files."""
@@ -109,8 +152,9 @@ class AutomationSyncer(BaseSyncer):
             remote = await self.get_remote_entities()
         local = self.get_local_entities()
 
-        # Track used filenames to handle collisions
-        used_filenames: set[str] = set()
+        # Every file on disk and every name handed out below, by owner, so a
+        # new automation never lands on another's file (see claim_filename).
+        owners = file_owners(self.local_path, self._id_in)
 
         with logfire.span("Write local files", dry_run=dry_run):
             for auto_id, config in remote.items():
@@ -127,13 +171,9 @@ class AutomationSyncer(BaseSyncer):
                 if auto_id in local and "_filename" in local[auto_id]:
                     filename = local[auto_id]["_filename"]
                 else:
-                    filename = filename_from_name(alias, auto_id)
-                    # Handle collisions by appending ID suffix
-                    if filename in used_filenames:
-                        stem = filename.rsplit(".yaml", 1)[0]
-                        filename = f"{stem}-{auto_id}.yaml"
+                    # Taken by another automation: `{slug}-{id}.yaml` instead
+                    filename = claim_filename(owners, filename_from_name(alias, auto_id), auto_id)
 
-                used_filenames.add(filename)
                 file_path = self.local_path / filename
                 rel_path = relative_path(file_path)
 
@@ -161,7 +201,7 @@ class AutomationSyncer(BaseSyncer):
             # Delete local files that don't exist in remote
             if sync_deletions:
                 for auto_id, local_data in local.items():
-                    if auto_id not in remote:
+                    if auto_id not in remote and self._was_read(auto_id):
                         filename = local_data.get("_filename")
                         if filename:
                             file_path = self.local_path / filename
@@ -175,7 +215,7 @@ class AutomationSyncer(BaseSyncer):
                                 result.deleted.append(auto_id)
             else:
                 # Warn about local files without remote counterpart
-                orphaned = [aid for aid in local if aid not in remote]
+                orphaned = [aid for aid in local if aid not in remote and self._was_read(aid)]
                 if orphaned and report_orphans:
                     console.print(
                         f"  [dim]{len(orphaned)} local file(s) not in HA "
@@ -203,6 +243,7 @@ class AutomationSyncer(BaseSyncer):
                        the actual push matches the diff that was shown to the user.
         """
         result = SyncResult(created=[], updated=[], deleted=[], renamed=[], errors=[])
+        self._remote_ids = None  # push decides on everything (see limit_remote_to_files)
 
         local = self.get_local_entities()
 
