@@ -428,3 +428,26 @@ def test_switch_as_x_is_named_by_display_name(tmp_path: Path) -> None:
     placements = place_helper_files(tmp_path, files, by_name=True)
     assert [p.action for p in placements] == ["unchanged"]
     assert (tmp_path / "hall_lights.yaml").exists()
+
+
+def test_place_restores_set_aside_files_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write failing midway puts the helpers back instead of leaving them in dotfiles."""
+    import ha_sync.sync.helper_files as helper_files
+
+    dump_yaml({"entry_id": "A", "v": 1}, tmp_path / "a.yaml")
+    dump_yaml({"entry_id": "B", "v": 2}, tmp_path / "b.yaml")
+    files = [
+        HelperFile("A", "A", {"id": "sensor.b"}, "a.yaml", {"entry_id": "A", "v": 1}),
+        HelperFile("B", "B", {"id": "sensor.a"}, "b.yaml", {"entry_id": "B", "v": 2}),
+    ]
+
+    def boom(*_: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(helper_files, "dump_yaml", boom)
+    with pytest.raises(OSError):
+        place_helper_files(tmp_path, files)
+    assert sorted(f.name for f in tmp_path.iterdir()) == ["a.yaml", "b.yaml"]
+    assert load_yaml(tmp_path / "a.yaml") == {"entry_id": "A", "v": 1}

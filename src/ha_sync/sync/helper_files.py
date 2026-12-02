@@ -195,21 +195,38 @@ def place_helper_files(
             os.replace(p.old, tmp)
             aside[p.key] = tmp
 
-    for p in placements:
-        f = by_key[p.key]
-        if p.action == "unchanged":
-            continue
-        if p.action == "renamed":
-            tmp = aside[p.key]
-            if p.new.exists():
-                # Only a concurrent writer gets here; the helper stays safe in tmp.
-                raise FileExistsError(f"Refusing to overwrite {p.new}; {f.key} is in {tmp}")
-            if f.content is not None:
-                dump_yaml(f.content, p.new)
-                tmp.unlink()
+    try:
+        for p in placements:
+            f = by_key[p.key]
+            if p.action == "unchanged":
+                continue
+            if p.action == "renamed":
+                tmp = aside[p.key]
+                if p.new.exists():
+                    # Only a concurrent writer gets here; the except below puts it back.
+                    raise FileExistsError(f"Refusing to overwrite {p.new}; {f.key} is in {tmp}")
+                if f.content is not None:
+                    dump_yaml(f.content, p.new)
+                    tmp.unlink()
+                else:
+                    os.replace(tmp, p.new)
             else:
-                os.replace(tmp, p.new)
-        else:
-            assert f.content is not None
-            dump_yaml(f.content, p.new)
+                assert f.content is not None
+                dump_yaml(f.content, p.new)
+    except Exception as e:
+        # Put every helper still set aside back where it was, so none is left
+        # hidden in a dotfile that the next sync would read as a deletion.
+        stranded = []
+        for p in placements:
+            tmp = aside.get(p.key)
+            if tmp is None or not tmp.exists():
+                continue
+            assert p.old is not None
+            if p.old.exists():
+                stranded.append(str(tmp))
+            else:
+                os.replace(tmp, p.old)
+        if stranded:
+            e.add_note(f"Helpers left in temporary files: {', '.join(stranded)}")
+        raise
     return placements
