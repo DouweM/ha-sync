@@ -945,8 +945,13 @@ async def _pull_three_way(
 
         # First pass: collect all diffs for preview
         syncer_diffs: list[SyncerDiff] = []
+        rename_plans: list[RenamePlan] = []
 
         for syncer, file_filters in syncers_with_filters:
+            renames = _plan_renames_to_ids(syncer, file_filters)
+            if renames:
+                rename_plans.append((syncer, file_filters, renames))
+
             base = syncer.get_base_entities()
             local = syncer.get_local_entities()
             remote = await syncer.get_remote_entities()
@@ -967,11 +972,12 @@ async def _pull_three_way(
             if remote_items or conflicts:
                 syncer_diffs.append((syncer, remote_items, conflicts, merged_remote))
 
-        if not syncer_diffs:
+        if not syncer_diffs and not rename_plans:
             console.print("[dim]No changes to pull[/dim]")
             return
 
         # Show preview
+        _print_rename_plans(rename_plans)
         all_remote = [item for _, remote_items, _, _ in syncer_diffs for item in remote_items]
         all_conflicts = [item for _, _, conflicts, _ in syncer_diffs for item in conflicts]
 
@@ -995,7 +1001,10 @@ async def _pull_three_way(
             console.print("[dim]Aborted[/dim]")
             raise typer.Exit(0)
 
-        # Second pass: execute
+        # Second pass: execute. Files move to their ids first, so what is
+        # pulled next lands in (and is compared with) the right file.
+        _apply_rename_plans(rename_plans)
+
         for syncer, remote_items, _conflicts, remote in syncer_diffs:
             if not remote_items:
                 continue
@@ -1024,15 +1033,32 @@ async def _pull_three_way(
 
 def _delete_local_files(syncer: BaseSyncer, items: list[ThreeWayDiffItem]) -> None:
     """Delete local files for entities that were deleted remotely."""
-    from ha_sync.sync.base import SimpleEntitySyncer
+    from ha_sync.sync.base import ConfigEntryBasedSyncer, SimpleEntitySyncer
+    from ha_sync.sync.config_entries import ConfigEntrySyncer
     from ha_sync.utils import relative_path
+
+    # Config entry helpers may have just moved to their id's name: look up
+    # where each file is now, by entry, rather than where the diff saw it.
+    now: dict[str, Path] = {}
+    if isinstance(syncer, ConfigEntrySyncer):
+        for key, data in syncer.get_local_entities().items():
+            now[key] = syncer.local_path / data["_filename"]
+    elif isinstance(syncer, ConfigEntryBasedSyncer):
+        for key, data in syncer.get_local_entities().items():
+            now[key] = syncer._subtype_path(data["subtype"]) / data["_filename"]
 
     for item in items:
         # Try to find the file from local data (_filename metadata)
         local_data = item.local or item.base
         file_path = None
 
-        if local_data and "_filename" in local_data:
+        if item.entity_id in now:
+            file_path = now[item.entity_id]
+        elif isinstance(syncer, ConfigEntryBasedSyncer):
+            # Not on disk any more; the diff's path at least has the subtype dir.
+            if item.file_path:
+                file_path = Path(item.file_path)
+        elif local_data and "_filename" in local_data:
             file_path = syncer.local_path / local_data["_filename"]
         elif item.file_path:
             file_path = Path(item.file_path)
@@ -1045,6 +1071,60 @@ def _delete_local_files(syncer: BaseSyncer, items: list[ThreeWayDiffItem]) -> No
             rel_path = relative_path(file_path)
             file_path.unlink()
             console.print(f"  [red]Deleted[/red] {rel_path}")
+
+
+type RenamePlan = tuple[BaseSyncer, list[Path] | None, list[tuple[Path, Path]]]
+
+
+def _renames_include(file_filters: list[Path] | None) -> Callable[[Path], bool] | None:
+    from ha_sync.utils import relative_path
+
+    if not file_filters:
+        return None
+    return lambda path: any(_matches_filter(relative_path(path), f) for f in file_filters)
+
+
+def _plan_renames_to_ids(
+    syncer: BaseSyncer, file_filters: list[Path] | None
+) -> list[tuple[Path, Path]]:
+    """Config entry helper files that aren't named after their own `id` yet.
+
+    Pull and sync only rewrite what changed in HA, so a file named the old way
+    (or after an `id` changed locally) would stay put until its helper changes.
+    This finds them all, from the local files alone, so a repo converges in
+    one go. With path filters, only the files they match move.
+    """
+    from ha_sync.sync.base import ConfigEntryBasedSyncer
+    from ha_sync.sync.config_entries import ConfigEntrySyncer
+
+    if not isinstance(syncer, ConfigEntrySyncer | ConfigEntryBasedSyncer):
+        return []
+    return syncer.rename_files_to_ids(dry_run=True, include=_renames_include(file_filters))
+
+
+def _print_rename_plans(plans: list[RenamePlan]) -> None:
+    from ha_sync.utils import relative_path
+
+    if not plans:
+        return
+    console.print("[bold]Local files to rename after their entity id:[/bold]\n")
+    for _, _, renames in plans:
+        for old, new in renames:
+            console.print(f"  [blue]R[/blue] {relative_path(old)} -> {relative_path(new)}")
+    console.print()
+
+
+def _apply_rename_plans(plans: list[RenamePlan]) -> None:
+    from ha_sync.sync.base import ConfigEntryBasedSyncer
+    from ha_sync.sync.config_entries import ConfigEntrySyncer
+    from ha_sync.utils import relative_path
+
+    for syncer, file_filters, _ in plans:
+        assert isinstance(syncer, ConfigEntrySyncer | ConfigEntryBasedSyncer)
+        console.print(f"\n[bold]Renaming {syncer.entity_type} files...[/bold]")
+        moves = syncer.rename_files_to_ids(include=_renames_include(file_filters))
+        for old, new in moves:
+            console.print(f"  [blue]Renamed[/blue] {relative_path(old)} -> {relative_path(new)}")
 
 
 async def _get_pull_diff(
@@ -1471,8 +1551,10 @@ def _get_file_path_fn(
     opaque numeric id). Falls back to ``<id>.yaml`` when no config is available.
     """
     from ha_sync.sync.base import ConfigEntryBasedSyncer, SimpleEntitySyncer
+    from ha_sync.sync.config_entries import ConfigEntrySyncer
     from ha_sync.sync.dashboards import DashboardSyncer
-    from ha_sync.utils import filename_from_id, filename_from_name
+    from ha_sync.sync.helper_files import NAMED_BY_DISPLAY_NAME, helper_filename
+    from ha_sync.utils import filename_from_id
     from ha_sync.utils import relative_path as rel_path
 
     def fp(entity_id: str) -> str | None:
@@ -1491,9 +1573,7 @@ def _get_file_path_fn(
             cfg = (local or {}).get(entity_id) or (remote or {}).get(entity_id) or {}
             subtype = cfg.get("subtype") or entity_id.split("/")[0]
             entry_id = cfg.get("entry_id") or entity_id.split("/")[-1]
-            filename = cfg.get("_filename") or filename_from_name(
-                cfg.get("name", entry_id), entry_id
-            )
+            filename = cfg.get("_filename") or helper_filename(cfg, entry_id)
             return rel_path(syncer._subtype_path(subtype) / filename)
         local_cfg = (local or {}).get(entity_id)
         if local_cfg and local_cfg.get("_filename"):
@@ -1501,6 +1581,9 @@ def _get_file_path_fn(
         elif isinstance(syncer, SimpleEntitySyncer):
             config = local_cfg or (remote or {}).get(entity_id) or {}
             filename = syncer.get_filename(entity_id, config)
+        elif isinstance(syncer, ConfigEntrySyncer):
+            config = local_cfg or (remote or {}).get(entity_id) or {}
+            filename = helper_filename(config, entity_id, syncer.domain in NAMED_BY_DISPLAY_NAME)
         else:
             filename = filename_from_id(entity_id)
         return rel_path(syncer.local_path / filename)
@@ -1988,8 +2071,13 @@ async def _sync_three_way(
 
         # Collect three-way diffs per syncer
         syncer_diffs: list[tuple[BaseSyncer, ThreeWayDiffResult, dict[str, dict]]] = []
+        rename_plans: list[RenamePlan] = []
 
         for syncer, file_filters in syncers_with_filters:
+            renames = _plan_renames_to_ids(syncer, file_filters)
+            if renames:
+                rename_plans.append((syncer, file_filters, renames))
+
             base = syncer.get_base_entities()
             local = syncer.get_local_entities()
             remote = await syncer.get_remote_entities()
@@ -2010,6 +2098,10 @@ async def _sync_three_way(
         all_local = [item for _, tw, _ in syncer_diffs for item in tw.local_only]
         all_remote = [item for _, tw, _ in syncer_diffs for item in tw.remote_only]
         all_conflicts = [item for _, tw, _ in syncer_diffs for item in tw.conflicts]
+
+        if rename_plans:
+            console.print()
+            _print_rename_plans(rename_plans)
 
         console.print("\n[bold]Remote changes (will be pulled):[/bold]\n")
         if all_remote:
@@ -2034,7 +2126,7 @@ async def _sync_three_way(
                     "\n[yellow]Use --theirs to accept remote or --ours to keep local[/yellow]"
                 )
 
-        if not all_local and not all_remote and not all_conflicts:
+        if not all_local and not all_remote and not all_conflicts and not rename_plans:
             console.print("\n[dim]Everything is in sync[/dim]")
             return
 
@@ -2055,7 +2147,10 @@ async def _sync_three_way(
             console.print("[dim]Aborted[/dim]")
             raise typer.Exit(0)
 
-        # Execute sync
+        # Execute sync. Files move to their ids first, so what is pulled next
+        # lands in the right file.
+        _apply_rename_plans(rename_plans)
+
         for syncer, tw_result, remote in syncer_diffs:
             if not tw_result.has_changes:
                 continue

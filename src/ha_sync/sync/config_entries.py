@@ -7,6 +7,7 @@ by domain and syncs them to/from local files.
 
 import asyncio
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -24,15 +25,26 @@ from ha_sync.models import (
     UtilityMeterHelper,
 )
 from ha_sync.utils import (
-    dump_yaml,
-    filename_from_name,
     git_list_files,
     git_read_file,
     load_yaml,
     relative_path,
 )
 
-from .base import BaseSyncer, DiffItem, SyncResult, rename_config_entry_helper
+from .base import (
+    BaseSyncer,
+    DiffItem,
+    SyncResult,
+    rename_config_entry_helper,
+    report_placements,
+)
+from .helper_files import (
+    NAMED_BY_DISPLAY_NAME,
+    HelperFile,
+    helper_filename,
+    place_helper_files,
+    primary_entity,
+)
 
 console = Console()
 logger = logging.getLogger(__name__)
@@ -120,6 +132,11 @@ class ConfigEntrySyncer(BaseSyncer):
     def _get_model(self) -> type[BaseEntityModel] | None:
         """Get the Pydantic model for this domain, if available."""
         return HELPER_MODELS.get(self.domain)
+
+    @property
+    def _by_name(self) -> bool:
+        """Whether this helper type's files are named by display name, not entity id."""
+        return self.domain in NAMED_BY_DISPLAY_NAME
 
     def _get_entity_domain(self) -> str | None:
         """Get the expected entity domain for this helper type."""
@@ -224,18 +241,21 @@ class ConfigEntrySyncer(BaseSyncer):
 
                 # Fetch entity_id from entity registry
                 entity_entries = await self._get_entity_registry_for_entry(entry["entry_id"])
-                if len(entity_entries) == 1:
-                    # Single entity - set the id field
-                    config["id"] = entity_entries[0].get("entity_id")
-                elif len(entity_entries) > 1:
-                    # Multiple entities (e.g., utility_meter with tariffs)
-                    # Use the first one as primary id
-                    config["id"] = entity_entries[0].get("entity_id")
+                # Several entities (a utility_meter with tariffs): the primary one.
+                primary = self._primary_entity(entity_entries, entry["entry_id"])
+                if primary:
+                    config["id"] = primary.get("entity_id")
 
                 result.append(config)
             except Exception:
                 pass
         return result
+
+    def _primary_entity(
+        self, entity_entries: list[dict[str, Any]], entry_id: str
+    ) -> dict[str, Any] | None:
+        """The entity whose id is the helper's `id`; see primary_entity."""
+        return primary_entity(entity_entries, entry_id, self._get_entity_domain())
 
     async def _update_entity_id(
         self,
@@ -267,8 +287,9 @@ class ConfigEntrySyncer(BaseSyncer):
         if not entity_entries:
             return None
 
-        # Check first entity (primary entity for multi-entity helpers)
-        current_id = entity_entries[0].get("entity_id")
+        # The primary entity for multi-entity helpers, the one pull reads as `id`
+        primary = self._primary_entity(entity_entries, entry_id)
+        current_id = primary.get("entity_id") if primary else None
         if not current_id or current_id == local_id:
             return None
 
@@ -317,15 +338,26 @@ class ConfigEntrySyncer(BaseSyncer):
 
         return result
 
-    def _get_filename(self, name: str, entry_id: str, existing_filenames: set[str]) -> str:
-        """Get a unique filename for a helper, handling collisions."""
-        filename = filename_from_name(name, entry_id)
-        if filename not in existing_filenames:
-            return filename
+    def rename_files_to_ids(
+        self, dry_run: bool = False, include: Callable[[Path], bool] | None = None
+    ) -> list[tuple[Path, Path]]:
+        """Move every local file to the name its own `id` gives it.
 
-        # Handle collision by appending entry_id suffix
-        base = filename.rsplit(".yaml", 1)[0]
-        return f"{base}-{entry_id}.yaml"
+        The one-off pass that lets a repo converge: pull only rewrites what
+        changed in HA, so without it a file named the old way stays put until
+        its helper changes. Collision-safe (see place_helper_files); only files
+        with an entry_id move, and with `include` only those it accepts.
+        Returns (old, new) for each file that moves (or would).
+        """
+        files = [
+            HelperFile(entry_id, entry_id, data, current=data["_filename"])
+            for entry_id, data in self.get_local_entities().items()
+            if include is None or include(self.local_path / data["_filename"])
+        ]
+        placements = place_helper_files(
+            self.local_path, files, dry_run=dry_run, by_name=self._by_name
+        )
+        return [(p.old, p.new) for p in placements if p.action == "renamed" and p.old]
 
     def get_base_entities(self) -> dict[str, dict[str, Any]]:
         """Get config entry helper entities from git HEAD."""
@@ -367,72 +399,43 @@ class ConfigEntrySyncer(BaseSyncer):
             remote = await self.get_remote_entities()
         local = self.get_local_entities()
 
-        # Track used filenames to handle collisions
-        used_filenames: set[str] = set()
-
+        # Every helper pulled is placed at once, so renames are collision-safe
+        # and never land on another helper's file (see place_helper_files).
+        files: list[HelperFile] = []
         for entry_id, data in remote.items():
-            name = data.get("name", entry_id)
             config = dict(data)
-
             if "entry_id" not in config:
                 config = {"entry_id": entry_id, **config}
-
-            ordered = self._normalize(config)
-
             try:
+                ordered = self._normalize(config)
+                current = None
+                changed = True
                 if entry_id in local:
-                    # Existing entry - check if name changed (needs rename)
                     local_data = local[entry_id]
-                    current_filename = local_data.get("_filename")
-                    expected_filename = self._get_filename(name, entry_id, used_filenames)
-                    used_filenames.add(expected_filename)
-
-                    # Remove _filename from comparison
+                    current = local_data.get("_filename")
                     local_normalized = self._normalize(
                         {k: v for k, v in local_data.items() if k != "_filename"}
                     )
-
-                    if current_filename and current_filename != expected_filename:
-                        # Name changed - rename file
-                        old_path = self.local_path / current_filename
-                        new_path = self.local_path / expected_filename
-                        if old_path.exists():
-                            old_rel = relative_path(old_path)
-                            new_rel = relative_path(new_path)
-                            if dry_run:
-                                console.print(f"  [cyan]Would rename[/cyan] {old_rel} -> {new_rel}")
-                            else:
-                                dump_yaml(ordered, new_path)
-                                old_path.unlink()
-                                console.print(f"  [blue]Renamed[/blue] {old_rel} -> {new_rel}")
-                            result.renamed.append((entry_id, entry_id))
-                    elif ordered != local_normalized:
-                        file_path = self.local_path / (current_filename or expected_filename)
-                        rel_path = relative_path(file_path)
-                        if dry_run:
-                            console.print(f"  [cyan]Would update[/cyan] {rel_path}")
-                        else:
-                            dump_yaml(ordered, file_path)
-                            console.print(f"  [yellow]Updated[/yellow] {rel_path}")
-                        result.updated.append(entry_id)
-                else:
-                    # New entry
-                    filename = self._get_filename(name, entry_id, used_filenames)
-                    used_filenames.add(filename)
-                    file_path = self.local_path / filename
-                    rel_path = relative_path(file_path)
-                    if dry_run:
-                        console.print(f"  [cyan]Would create[/cyan] {rel_path}")
-                    else:
-                        dump_yaml(ordered, file_path)
-                        console.print(f"  [green]Created[/green] {rel_path}")
-                    result.created.append(entry_id)
-
+                    changed = ordered != local_normalized
+                files.append(
+                    HelperFile(entry_id, entry_id, data, current, ordered if changed else None)
+                )
             except Exception as e:
                 result.errors.append((entry_id, str(e)))
-                file_path = self.local_path / self._get_filename(name, entry_id, set())
-                rel_path = relative_path(file_path)
+                rel_path = relative_path(
+                    self.local_path / helper_filename(data, entry_id, self._by_name)
+                )
                 console.print(f"  [red]Error[/red] {rel_path}: {e}")
+
+        try:
+            placements = place_helper_files(
+                self.local_path, files, dry_run=dry_run, by_name=self._by_name
+            )
+        except Exception as e:
+            result.errors.extend((f.key, str(e)) for f in files)
+            console.print(f"  [red]Error[/red] {relative_path(self.local_path)}: {e}")
+            placements = []
+        report_placements(placements, result, dry_run)
 
         if sync_deletions:
             for entry_id, local_data in local.items():
@@ -513,13 +516,19 @@ class ConfigEntrySyncer(BaseSyncer):
                 if item.status in ("added", "modified") and item.entity_id in local
             ]
 
+        # Updated helpers whose `id` names another file move there, all at once
+        # after the loop so two swapping names both land (see place_helper_files).
+        follow: list[HelperFile] = []
+
         for entry_id, data in items_to_process:
             name = data.get("name", entry_id)
             local_id = data.get("id")  # Desired entity_id from local config
             current_filename = data.get("_filename")
             # Remove _filename and id before sending to HA (id is for entity registry)
             config = {k: v for k, v in data.items() if k not in ("_filename", "id")}
-            file_path = self.local_path / (current_filename or filename_from_name(name, entry_id))
+            file_path = self.local_path / (
+                current_filename or helper_filename(data, entry_id, self._by_name)
+            )
             rel_path = relative_path(file_path)
 
             # Determine if this is an update (existing in remote) or create (new)
@@ -546,6 +555,7 @@ class ConfigEntrySyncer(BaseSyncer):
                             )
                         if local_id:
                             await self._update_entity_id(entry_id, local_id, dry_run=True)
+                        follow.append(HelperFile(entry_id, entry_id, data, current_filename))
                         continue
 
                     await self.client.update_config_entry(entry_id, config)
@@ -570,6 +580,8 @@ class ConfigEntrySyncer(BaseSyncer):
                         )
                         if rename_result:
                             result.renamed.append(rename_result)
+                    # A changed `id` moves the file too.
+                    follow.append(HelperFile(entry_id, entry_id, data, current_filename))
                 else:
                     if dry_run:
                         console.print(f"  [cyan]Would create[/cyan] {rel_path}")
@@ -583,17 +595,22 @@ class ConfigEntrySyncer(BaseSyncer):
                     # Update local file with new entry_id (preserve id if set)
                     config["entry_id"] = new_entry_id
                     if local_id:
+                        local_id = self._expand_entity_id(local_id)
                         config["id"] = local_id
-                    new_filename = filename_from_name(name, new_entry_id)
-                    new_file_path = self.local_path / new_filename
-
-                    dump_yaml(self._normalize(config), new_file_path)
-
-                    # Remove old file if filename changed
-                    if current_filename and current_filename != new_filename:
-                        old_path = self.local_path / current_filename
-                        if old_path.exists():
-                            old_path.unlink()
+                    # Never onto another helper's file (see place_helper_files).
+                    place_helper_files(
+                        self.local_path,
+                        [
+                            HelperFile(
+                                new_entry_id,
+                                new_entry_id,
+                                {"id": local_id, "name": name},
+                                current_filename,
+                                self._normalize(config),
+                            )
+                        ],
+                        by_name=self._by_name,
+                    )
 
                     # Handle entity_id renaming for new entries (wait for entity to be created)
                     if local_id:
@@ -609,6 +626,17 @@ class ConfigEntrySyncer(BaseSyncer):
                 result.errors.append((entry_id, str(e)))
                 console.print(f"  [red]Error[/red] {rel_path}: {e}")
 
+        try:
+            placements = place_helper_files(
+                self.local_path,
+                [f for f in follow if f.current],
+                dry_run=dry_run,
+                by_name=self._by_name,
+            )
+            report_placements(placements, None, dry_run)
+        except Exception as e:
+            console.print(f"  [red]Error[/red] moving files to their ids: {e}")
+
         if sync_deletions:
             # remote is guaranteed to be fetched for deletions (has_deletions check or force mode)
             assert remote is not None
@@ -623,8 +651,9 @@ class ConfigEntrySyncer(BaseSyncer):
                 ]
 
             for entry_id in items_to_delete:
-                name = remote[entry_id].get("name", entry_id)
-                file_path = self.local_path / filename_from_name(name, entry_id)
+                file_path = self.local_path / helper_filename(
+                    remote[entry_id], entry_id, self._by_name
+                )
                 rel_path = relative_path(file_path)
                 try:
                     if dry_run:
@@ -665,8 +694,9 @@ class ConfigEntrySyncer(BaseSyncer):
         local = self.get_local_entities()
 
         for entry_id, local_data in local.items():
-            name = local_data.get("name", entry_id)
-            filename = local_data.get("_filename", filename_from_name(name, entry_id))
+            filename = local_data.get(
+                "_filename", helper_filename(local_data, entry_id, self._by_name)
+            )
             file_path = self.local_path / filename
             rel_path = relative_path(file_path)
 
@@ -704,8 +734,7 @@ class ConfigEntrySyncer(BaseSyncer):
         for entry_id in remote:
             if entry_id not in local:
                 remote_data = remote[entry_id]
-                name = remote_data.get("name", entry_id)
-                filename = filename_from_name(name, entry_id)
+                filename = helper_filename(remote_data, entry_id, self._by_name)
                 file_path = self.local_path / filename
                 rel_path = relative_path(file_path)
                 items.append(

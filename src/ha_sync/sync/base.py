@@ -1,6 +1,7 @@
 """Base class for entity syncers."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
@@ -23,6 +24,8 @@ from ha_sync.utils import (
     load_yaml,
     relative_path,
 )
+
+from .helper_files import HelperFile, Placement, helper_filename, place_helper_files, primary_entity
 
 console = Console()
 
@@ -605,6 +608,37 @@ class SimpleEntitySyncer(BaseSyncer):
             return items
 
 
+def report_placements(
+    placements: list[Placement], result: SyncResult | None, dry_run: bool
+) -> None:
+    """Print what place_helper_files did (or would do) and record it in `result`."""
+    for p in placements:
+        new_rel = relative_path(p.new)
+        if p.action == "renamed":
+            assert p.old is not None
+            old_rel = relative_path(p.old)
+            if dry_run:
+                console.print(f"  [cyan]Would rename[/cyan] {old_rel} -> {new_rel}")
+            else:
+                console.print(f"  [blue]Renamed[/blue] {old_rel} -> {new_rel}")
+            if result is not None:
+                result.renamed.append((p.key, p.key))
+        elif p.action == "created":
+            if dry_run:
+                console.print(f"  [cyan]Would create[/cyan] {new_rel}")
+            else:
+                console.print(f"  [green]Created[/green] {new_rel}")
+            if result is not None:
+                result.created.append(p.key)
+        elif p.action == "updated":
+            if dry_run:
+                console.print(f"  [cyan]Would update[/cyan] {new_rel}")
+            else:
+                console.print(f"  [yellow]Updated[/yellow] {new_rel}")
+            if result is not None:
+                result.updated.append(p.key)
+
+
 async def rename_config_entry_helper(
     client: HAClient,
     entry_id: str,
@@ -792,10 +826,11 @@ class ConfigEntryBasedSyncer(BaseSyncer):
             return None
 
         entity_entries = await self._get_entity_registry_for_entry(entry_id)
-        if not entity_entries:
+        primary = primary_entity(entity_entries, entry_id, subtype)
+        if not primary:
             return None
 
-        current_id = entity_entries[0].get("entity_id")
+        current_id = primary.get("entity_id")
         if not current_id or current_id == local_id:
             return None
 
@@ -812,16 +847,31 @@ class ConfigEntryBasedSyncer(BaseSyncer):
 
         return (current_id, local_id)
 
-    def _get_filename(self, name: str, entry_id: str, existing_filenames: set[str]) -> str:
-        """Get a unique filename for a helper, handling collisions."""
-        from ha_sync.utils import filename_from_name
+    def rename_files_to_ids(
+        self, dry_run: bool = False, include: Callable[[Path], bool] | None = None
+    ) -> list[tuple[Path, Path]]:
+        """Move every local file to the name its own `id` gives it.
 
-        filename = filename_from_name(name, entry_id)
-        if filename not in existing_filenames:
-            return filename
-        # Handle collision by appending entry_id suffix
-        base = filename.rsplit(".yaml", 1)[0]
-        return f"{base}-{entry_id}.yaml"
+        The one-off pass that lets a repo converge: pull only rewrites what
+        changed in HA, so without it a file named the old way stays put until
+        its helper changes. Collision-safe per subtype directory (see
+        place_helper_files); only files with an entry_id move, and with
+        `include` only those it accepts. Returns (old, new) for each move.
+        """
+        by_subtype: dict[str, list[HelperFile]] = {}
+        for full_id, data in self.get_local_entities().items():
+            entry_id = data.get("entry_id")
+            path = self._subtype_path(data["subtype"]) / data["_filename"]
+            if not entry_id or (include is not None and not include(path)):
+                continue
+            by_subtype.setdefault(data["subtype"], []).append(
+                HelperFile(full_id, entry_id, data, current=data["_filename"])
+            )
+        moves: list[tuple[Path, Path]] = []
+        for subtype, files in sorted(by_subtype.items()):
+            placements = place_helper_files(self._subtype_path(subtype), files, dry_run=dry_run)
+            moves += [(p.old, p.new) for p in placements if p.action == "renamed" and p.old]
+        return moves
 
     # Common implementations
 
@@ -857,8 +907,9 @@ class ConfigEntryBasedSyncer(BaseSyncer):
 
                     # Fetch entity_id from entity registry
                     entity_entries = await self._get_entity_registry_for_entry(entry_id)
-                    if entity_entries:
-                        helper["id"] = entity_entries[0].get("entity_id")
+                    primary = primary_entity(entity_entries, entry_id, step_id)
+                    if primary:
+                        helper["id"] = primary.get("entity_id")
 
                     result[f"{step_id}/{entry_id}"] = {
                         "subtype": step_id,
@@ -934,7 +985,6 @@ class ConfigEntryBasedSyncer(BaseSyncer):
         remote: dict[str, Any] | None = None,
     ) -> SyncResult:
         """Pull helpers from Home Assistant to local files."""
-        from ha_sync.utils import dump_yaml
 
         with logfire.span(
             f"Pull {self.entity_type}s", entity_type=self.entity_type, dry_run=dry_run
@@ -947,22 +997,14 @@ class ConfigEntryBasedSyncer(BaseSyncer):
                 remote = await self.get_remote_entities()
             local = self.get_local_entities()
 
-            # Track used filenames per subtype to handle collisions
-            used_filenames: dict[str, set[str]] = {}
+            # Every helper pulled is placed at once per subtype directory, so
+            # renames are collision-safe and never land on another helper's
+            # file (see place_helper_files).
+            by_subtype: dict[str, list[HelperFile]] = {}
 
             for full_id, data in remote.items():
                 subtype = data["subtype"]
                 entry_id = data.get("entry_id", full_id.split("/")[-1])
-                name = data.get("name", entry_id)
-
-                # Create subtype directory
-                subtype_path = self._subtype_path(subtype)
-                if not dry_run:
-                    subtype_path.mkdir(parents=True, exist_ok=True)
-
-                # Track filenames per subtype
-                if subtype not in used_filenames:
-                    used_filenames[subtype] = set()
 
                 # Remove subtype from data for storage
                 config = {k: v for k, v in data.items() if k != "subtype"}
@@ -981,71 +1023,37 @@ class ConfigEntryBasedSyncer(BaseSyncer):
                 else:
                     ordered = config
 
-                try:
-                    if full_id in local:
-                        # Existing entry - check if name changed (needs rename)
-                        local_data = local[full_id]
-                        current_filename = local_data.get("_filename")
-                        expected_filename = self._get_filename(
-                            name, entry_id, used_filenames[subtype]
-                        )
-                        used_filenames[subtype].add(expected_filename)
-
-                        # Remove metadata from comparison
-                        local_config = {
-                            k: v for k, v in local_data.items() if k not in ("subtype", "_filename")
-                        }
-                        if model_class:
-                            try:
-                                local_normalized = model_class.normalize(local_config)
-                            except Exception:
-                                local_normalized = local_config
-                        else:
+                current = None
+                changed = True
+                if full_id in local:
+                    local_data = local[full_id]
+                    current = local_data.get("_filename")
+                    # Remove metadata from comparison
+                    local_config = {
+                        k: v for k, v in local_data.items() if k not in ("subtype", "_filename")
+                    }
+                    if model_class:
+                        try:
+                            local_normalized = model_class.normalize(local_config)
+                        except Exception:
                             local_normalized = local_config
-
-                        if current_filename and current_filename != expected_filename:
-                            # Name changed - rename file
-                            old_path = subtype_path / current_filename
-                            new_path = subtype_path / expected_filename
-                            if old_path.exists():
-                                old_rel = relative_path(old_path)
-                                new_rel = relative_path(new_path)
-                                if dry_run:
-                                    console.print(
-                                        f"  [cyan]Would rename[/cyan] {old_rel} -> {new_rel}"
-                                    )
-                                else:
-                                    dump_yaml(ordered, new_path)
-                                    old_path.unlink()
-                                    console.print(f"  [blue]Renamed[/blue] {old_rel} -> {new_rel}")
-                                result.renamed.append((full_id, full_id))
-                        elif ordered != local_normalized:
-                            file_path = subtype_path / (current_filename or expected_filename)
-                            rel_path = relative_path(file_path)
-                            if dry_run:
-                                console.print(f"  [cyan]Would update[/cyan] {rel_path}")
-                            else:
-                                dump_yaml(ordered, file_path)
-                                console.print(f"  [yellow]Updated[/yellow] {rel_path}")
-                            result.updated.append(full_id)
                     else:
-                        # New entry
-                        filename = self._get_filename(name, entry_id, used_filenames[subtype])
-                        used_filenames[subtype].add(filename)
-                        file_path = subtype_path / filename
-                        rel_path = relative_path(file_path)
-                        if dry_run:
-                            console.print(f"  [cyan]Would create[/cyan] {rel_path}")
-                        else:
-                            dump_yaml(ordered, file_path)
-                            console.print(f"  [green]Created[/green] {rel_path}")
-                        result.created.append(full_id)
+                        local_normalized = local_config
+                    changed = ordered != local_normalized
 
+                by_subtype.setdefault(subtype, []).append(
+                    HelperFile(full_id, entry_id, data, current, ordered if changed else None)
+                )
+
+            for subtype, files in by_subtype.items():
+                subtype_path = self._subtype_path(subtype)
+                try:
+                    placements = place_helper_files(subtype_path, files, dry_run=dry_run)
                 except Exception as e:
-                    result.errors.append((full_id, str(e)))
-                    file_path = subtype_path / self._get_filename(name, entry_id, set())
-                    rel_path = relative_path(file_path)
-                    console.print(f"  [red]Error[/red] {rel_path}: {e}")
+                    result.errors.extend((f.key, str(e)) for f in files)
+                    console.print(f"  [red]Error[/red] {relative_path(subtype_path)}: {e}")
+                    continue
+                report_placements(placements, result, dry_run)
 
             # Delete local files that don't exist in remote
             if sync_deletions:
@@ -1083,8 +1091,6 @@ class ConfigEntryBasedSyncer(BaseSyncer):
     ) -> SyncResult:
         """Push local helpers to Home Assistant."""
         import asyncio
-
-        from ha_sync.utils import dump_yaml, filename_from_name
 
         with logfire.span(
             f"Push {self.entity_type}s",
@@ -1125,6 +1131,10 @@ class ConfigEntryBasedSyncer(BaseSyncer):
                     if item.status in ("added", "modified") and item.entity_id in local
                 ]
 
+            # Updated helpers whose `id` names another file move there, all at
+            # once after the loop so swapped names both land.
+            follow: dict[str, list[HelperFile]] = {}
+
             # Process creates and updates
             for full_id, data in items_to_process:
                 subtype = data["subtype"]
@@ -1135,7 +1145,7 @@ class ConfigEntryBasedSyncer(BaseSyncer):
                 # Remove metadata and id before sending to HA
                 config = {k: v for k, v in data.items() if k not in ("subtype", "_filename", "id")}
                 file_path = self._subtype_path(subtype) / (
-                    current_filename or filename_from_name(name, entry_id or "new")
+                    current_filename or helper_filename(data, entry_id or "new")
                 )
                 rel_path = relative_path(file_path)
 
@@ -1163,6 +1173,10 @@ class ConfigEntryBasedSyncer(BaseSyncer):
                                 await self._update_entity_id(
                                     entry_id, local_id, subtype, dry_run=True
                                 )
+                            if entry_id and current_filename:
+                                follow.setdefault(subtype, []).append(
+                                    HelperFile(full_id, entry_id, data, current_filename)
+                                )
                             continue
 
                         await self._update_helper(entry_id, config)  # type: ignore[arg-type]
@@ -1187,6 +1201,11 @@ class ConfigEntryBasedSyncer(BaseSyncer):
                             )
                             if rename_result:
                                 result.renamed.append(rename_result)
+                        # A changed `id` moves the file too.
+                        if entry_id and current_filename:
+                            follow.setdefault(subtype, []).append(
+                                HelperFile(full_id, entry_id, data, current_filename)
+                            )
                     else:
                         if dry_run:
                             console.print(f"  [cyan]Would create[/cyan] {rel_path}")
@@ -1200,17 +1219,21 @@ class ConfigEntryBasedSyncer(BaseSyncer):
                         # Update local file with new entry_id
                         config["entry_id"] = new_entry_id
                         if local_id:
+                            local_id = self._expand_entity_id(local_id, subtype)
                             config["id"] = local_id
-                        new_filename = filename_from_name(name, new_entry_id)
-                        new_file_path = self._subtype_path(subtype) / new_filename
-
-                        dump_yaml(config, new_file_path)
-
-                        # Remove old file if filename changed
-                        if current_filename and current_filename != new_filename:
-                            old_path = self._subtype_path(subtype) / current_filename
-                            if old_path.exists():
-                                old_path.unlink()
+                        # Never onto another helper's file (see place_helper_files).
+                        place_helper_files(
+                            self._subtype_path(subtype),
+                            [
+                                HelperFile(
+                                    f"{subtype}/{new_entry_id}",
+                                    new_entry_id,
+                                    {"id": local_id, "name": name},
+                                    current_filename,
+                                    config,
+                                )
+                            ],
+                        )
 
                         # Handle entity_id renaming for new entries
                         if local_id:
@@ -1225,6 +1248,15 @@ class ConfigEntryBasedSyncer(BaseSyncer):
                 except Exception as e:
                     result.errors.append((full_id, str(e)))
                     console.print(f"  [red]Error[/red] {rel_path}: {e}")
+
+            for subtype, files in follow.items():
+                try:
+                    placements = place_helper_files(
+                        self._subtype_path(subtype), files, dry_run=dry_run
+                    )
+                    report_placements(placements, None, dry_run)
+                except Exception as e:
+                    console.print(f"  [red]Error[/red] moving files to their ids: {e}")
 
             # Process deletions
             if sync_deletions:
@@ -1241,8 +1273,9 @@ class ConfigEntryBasedSyncer(BaseSyncer):
                     remote_data = remote[full_id]
                     subtype = remote_data.get("subtype", full_id.split("/")[0])
                     del_entry_id: str = remote_data.get("entry_id") or full_id.split("/")[-1]
-                    name = remote_data.get("name", del_entry_id)
-                    file_path = self._subtype_path(subtype) / filename_from_name(name, del_entry_id)
+                    file_path = self._subtype_path(subtype) / helper_filename(
+                        remote_data, del_entry_id
+                    )
                     rel_path = relative_path(file_path)
                     try:
                         if dry_run:
@@ -1269,8 +1302,6 @@ class ConfigEntryBasedSyncer(BaseSyncer):
 
     async def diff(self, remote: dict[str, dict[str, Any]] | None = None) -> list[DiffItem]:
         """Compare local helpers with remote."""
-        from ha_sync.utils import filename_from_name
-
         with logfire.span(f"Diff {self.entity_type}s", entity_type=self.entity_type):
             items: list[DiffItem] = []
 
@@ -1281,8 +1312,7 @@ class ConfigEntryBasedSyncer(BaseSyncer):
             for full_id, local_data in local.items():
                 subtype = local_data["subtype"]
                 entry_id = local_data.get("entry_id", full_id.split("/")[-1])
-                name = local_data.get("name", entry_id)
-                filename = local_data.get("_filename", filename_from_name(name, entry_id))
+                filename = local_data.get("_filename", helper_filename(local_data, entry_id))
                 file_path = self._subtype_path(subtype) / filename
                 rel_path = relative_path(file_path)
 
@@ -1340,8 +1370,7 @@ class ConfigEntryBasedSyncer(BaseSyncer):
                     remote_data = remote[full_id]
                     subtype = remote_data.get("subtype", full_id.split("/")[0])
                     entry_id = remote_data.get("entry_id", full_id.split("/")[-1])
-                    name = remote_data.get("name", entry_id)
-                    filename = filename_from_name(name, entry_id)
+                    filename = helper_filename(remote_data, entry_id)
                     file_path = self._subtype_path(subtype) / filename
                     rel_path = relative_path(file_path)
                     remote_config = {k: v for k, v in remote_data.items() if k != "subtype"}
