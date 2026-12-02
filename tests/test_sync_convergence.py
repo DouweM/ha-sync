@@ -380,3 +380,28 @@ def test_two_way_pull_lists_the_moves_and_honours_the_filter(temp_sync_dir: Path
     assert _files(temp_sync_dir) == {"douwe_where.yaml": "e1", "gaby.yaml": "e2"}
     assert load_yaml(temp_sync_dir / new)["state"] == "{{ 2 }}"
     assert load_yaml(temp_sync_dir / SENSOR / "gaby.yaml")["state"] == "{{ 1 }}"
+
+
+def test_removing_a_key_with_a_non_default_value_is_a_change() -> None:
+    """Model defaults match HA's, so dropping `has_time: true` or a timer's
+    `restore: true` still differs from HA (which keeps the value)."""
+    from ha_sync.models import InputDatetime, Timer
+
+    base = {"id": "x", "name": "X", "has_date": True}
+    assert InputDatetime.normalize({**base, "has_time": True}) != InputDatetime.normalize(base)
+    timer = {"id": "t", "name": "T"}
+    assert Timer.normalize({**timer, "restore": True}) != Timer.normalize(timer)
+
+
+def test_deleting_a_local_dashboard_removes_its_directory(tmp_path: Path) -> None:
+    from ha_sync.sync.base import DiffItem
+    from ha_sync.sync.dashboards import DashboardSyncer
+
+    view_dir = tmp_path / "foo"
+    view_dir.mkdir()
+    (view_dir / "00_view.yaml").write_text("title: x\n")
+    syncer = MagicMock(spec=DashboardSyncer)
+    syncer.local_path = tmp_path
+    item = DiffItem(entity_id="foo", status="deleted", file_path=str(view_dir))
+    cli._delete_local_files(syncer, [item])
+    assert not view_dir.exists()

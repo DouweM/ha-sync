@@ -1,6 +1,7 @@
 """CLI interface for ha-sync."""
 
 import asyncio
+import shutil
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -1066,7 +1067,14 @@ def _delete_local_files(syncer: BaseSyncer, items: Sequence[ThreeWayDiffItem | D
 
         if file_path and file_path.exists():
             rel_path = relative_path(file_path)
-            file_path.unlink()
+            if file_path.is_dir():
+                # A dashboard is a directory of view files.
+                if not isinstance(syncer, DashboardSyncer):
+                    console.print(f"  [red]Error[/red] not deleting directory {rel_path}")
+                    continue
+                shutil.rmtree(file_path)
+            else:
+                file_path.unlink()
             console.print(f"  [red]Deleted[/red] {rel_path}")
 
 

@@ -168,8 +168,9 @@ class InputDatetime(BaseEntityModel):
     id: str = Field(pattern=r"^[a-z0-9_]+$")
     name: str
     icon: str | None = None
-    has_date: bool = True
-    has_time: bool = True
+    # HA's own defaults: a key left out means False, so a removed key is a change.
+    has_date: bool = False
+    has_time: bool = False
     initial: str | None = None
 
 
@@ -188,7 +189,7 @@ class Timer(BaseEntityModel):
     name: str
     icon: str | None = None
     duration: str | None = None  # HH:MM:SS format
-    restore: bool = True
+    restore: bool = False  # HA's default for timers (counters default to True)
 
 
 class Schedule(BaseEntityModel):
