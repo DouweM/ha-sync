@@ -287,7 +287,7 @@ display name changes:
 `pull`, `sync` and `push` first move any config entry helper file that isn't
 named that way (listed in the preview, confirmed with the rest), so a checkout
 converges in one go. Changing the `id` in a file renames the entity in HA on
-push: automations and scripts are created under the new id before the old is
+push: automations, scripts and scenes are created under the new id before the old is
 deleted, and input helpers are recreated (HA derives their id from the name,
 so set a name that slugifies to the new id).
 

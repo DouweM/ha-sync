@@ -9,14 +9,14 @@ Key commands (all accept multiple paths, e.g., `automations/ scripts/`):
 - `push [PATHS...]`: Push local changes to HA. Pushes exactly what the preview lists, only for the paths given. Changes made in HA since the last sync are listed, not reverted (`--ours` overrides). Always asks confirmation. Exit 0 done, 1 on errors, 2 if not confirmed, 3 if something was held back.
 - `diff [PATHS...]`: Show differences. Uses three-way diff in git repos (local changes / remote changes / conflicts).
 - `validate [PATHS...] [-t]`: Validate YAML. Use `-t` to also validate templates against HA. Exit 1 only on errors (syntax; undefined names outside scripts; what HA rejects whatever the values); warnings (stub-value render failures, undefined names in scripts) never fail.
+- `render <VIEW_PATH> [-u USER]`: Render a dashboard view as CLI text. Always pass `-u Douwe`. Use when asked to "show" or "render" a dashboard. If icons are missing or display incorrectly, fix the `ICON_EMOJI` mapping in `src/ha_sync/render.py` first - don't assume the dashboard YAML needs icon specifications.
 
 How it works (keep these in mind when changing it):
 - Three-way base: what ha-sync last pushed/pulled per entity, recorded in `.git/ha-sync/` (`src/ha_sync/state.py`), else git HEAD. pull, sync, push and diff all use it.
-- File names (`src/ha_sync/sync/helper_files.py` for config entry helpers): scripts and input helpers by id, automations and scenes by alias/name, config entry helpers by their entity's object id, except `switch_as_x` by display name. pull/sync/push run a rename pass first that moves helper files to those names (previewed, confirmed).
+- File names (`src/ha_sync/sync/helper_files.py` for config entry helpers): scripts and input helpers by id, automations and scenes by alias/name, config entry helpers by their entity's object id, except `switch_as_x` by display name. pull/sync/push run a rename pass first that moves config entry helper files to those names (previewed, confirmed).
 - An `id` changed in a file is a rename: created under the new id, then the old deleted.
 - Multi-step options flows (e.g. generic_thermostat presets): steps after the first live under `steps: {<step_id>: {...}}` in the helper file.
 - Tests are unit tests against mocked HA clients: `uv run pytest -q`.
-- `render <VIEW_PATH> [-u USER]`: Render a dashboard view as CLI text. Always pass `-u Douwe`. Use when asked to "show" or "render" a dashboard. If icons are missing or display incorrectly, fix the `ICON_EMOJI` mapping in `src/ha_sync/render.py` first - don't assume the dashboard YAML needs icon specifications.
 
 Don't run `ha-sync` in the current directory, always use a temp dir if you want to test something. NEVER use destructive commands (e.g. `push`, `--all`, or `--sync-deletions`) without verification.
 
