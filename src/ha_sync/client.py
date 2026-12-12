@@ -6,10 +6,15 @@ from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
 import aiohttp
-import click
 import httpx
 import logfire
 from rich.console import Console
+
+# The CLI only turns a ClickException into a clean message and exit 1 when it is
+# the class Typer itself catches. Typer 0.26 vendors Click as `typer._click` and
+# no longer depends on Click, so `import click` fails on a fresh install, and
+# Click's own class would not be caught anyway.
+from typer._click.exceptions import ClickException
 
 console = Console()
 
@@ -68,7 +73,7 @@ class HAAPIError(Exception):
         super().__init__(self.ha_message)
 
 
-class RemoteReadError(click.ClickException):
+class RemoteReadError(ClickException):
     """Reading something from Home Assistant failed, so the remote side is incomplete.
 
     Acting on a partial remote is what makes a read failure dangerous: an entry

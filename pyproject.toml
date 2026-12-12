@@ -21,7 +21,7 @@ classifiers = [
 ]
 requires-python = ">=3.13"
 dependencies = [
-    "typer>=0.15",
+    "typer>=0.26",
     "aiohttp>=3.9",
     "httpx>=0.28",
     "pyyaml>=6.0",
