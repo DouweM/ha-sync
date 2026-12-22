@@ -1,5 +1,6 @@
 """Tests for CLI commands."""
 
+from importlib.metadata import version
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -178,12 +179,12 @@ class TestInitCommand:
 class TestVersionCommand:
     """Tests for the version CLI command."""
 
-    def test_version_shows_version(self) -> None:
-        """Test that version command shows version."""
+    def test_version_matches_installed_distribution(self) -> None:
+        """The CLI should track the installed release across version bumps."""
         result = runner.invoke(app, ["version"])
 
         assert result.exit_code == 0
-        assert "ha-sync version" in result.output
+        assert result.output.strip() == f"ha-sync version {version('ha-sync')}"
 
 
 class TestStalenessDetection:

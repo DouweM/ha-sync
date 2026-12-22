@@ -1,3 +1,8 @@
 """Home Assistant UI/YAML Sync Tool."""
 
-__version__ = "0.1.0"
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    __version__ = version("ha-sync")
+except PackageNotFoundError:  # Running from an uninstalled source checkout.
+    __version__ = "unknown"
