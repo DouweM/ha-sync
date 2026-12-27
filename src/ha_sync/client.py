@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 from collections.abc import Awaitable, Callable, Iterable
+from datetime import datetime
 from typing import Any
 
 import aiohttp
@@ -1336,6 +1337,37 @@ class HAClient:
             return None
         self._check_response(response)
         return response.json()
+
+    @logfire.instrument("Get history: {entity_ids}")
+    async def get_history(
+        self,
+        entity_ids: list[str],
+        start: datetime,
+        end: datetime,
+        attributes: bool = False,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """State changes of each entity between start and end, oldest first.
+
+        Read-only (HA's history API). Each entity's first entry is its state at
+        `start`, not a change. Without `attributes`, entries carry only `state`
+        and `last_changed`. With it, every change is returned, attribute-only
+        ones included (HA leaves those out unless asked), each with its
+        `attributes` and `last_updated`.
+
+        Only what the recorder kept is there: as far back as its
+        `purge_keep_days` (10 days by default), and nothing for an entity it
+        excludes. An entity with no entries may be quiet, unrecorded or
+        unknown; ask `get_entity_state` to tell them apart.
+        """
+        params = {"filter_entity_id": ",".join(entity_ids), "end_time": end.isoformat()}
+        if attributes:
+            params["significant_changes_only"] = "0"
+        else:
+            params |= {"minimal_response": "", "no_attributes": ""}
+        response = await self.http.get(f"/api/history/period/{start.isoformat()}", params=params)
+        self._check_response(response)
+        found = {rows[0]["entity_id"]: rows for rows in response.json() if rows}
+        return {entity_id: found.get(entity_id, []) for entity_id in entity_ids}
 
     @logfire.instrument("Check HA config")
     async def check_config(self) -> dict[str, Any]:

@@ -230,6 +230,7 @@ ha-sync render dashboards/home/00_main.yaml -u bob # Render as a specific user
 ha-sync template "{{ states('sensor.temperature') }}"  # Test a template
 ha-sync search light              # Search for entities
 ha-sync state light.living_room   # Get entity state
+ha-sync history cover.gate -s 7d  # State changes over a period (read-only)
 ha-sync status                    # Show connection status
 ```
 
