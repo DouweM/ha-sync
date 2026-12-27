@@ -2838,7 +2838,11 @@ def history(
     """Show the state changes of entities over a period (read-only).
 
     Times are in Home Assistant's time zone. The first line per entity is its
-    state when the period starts.
+    state when the period starts. With --attributes, attribute-only changes are
+    shown too, timed by when they happened (last_updated).
+
+    History only goes back as far as the recorder keeps it (10 days by
+    default), and entities the recorder excludes have none.
     """
     with logfire.span("ha-sync history", entities=entities):
         config = get_config()
@@ -2861,14 +2865,25 @@ async def _history(
         if start >= end:
             raise typer.BadParameter("--since must be before --until")
         found = await client.get_history(entities, start, end, attributes)
+        # No history can mean quiet, unrecorded or a typo: only a current
+        # state tells the first two from the last.
+        unknown = {
+            entity_id
+            for entity_id, rows in found.items()
+            if not rows and await client.get_entity_state(entity_id) is None
+        }
 
     for entity_id, rows in found.items():
         console.print(f"[bold]{escape(entity_id)}[/bold]")
+        if entity_id in unknown:
+            console.print("  [red]unknown entity[/red]")
+            continue
         if not rows:
-            console.print("  [dim]no history in this period[/dim]")
+            console.print("  [dim]no history in this period (unchanged, or not recorded)[/dim]")
             continue
         for i, row in enumerate(rows):
-            at = datetime.fromisoformat(row["last_changed"]).astimezone(tz)
+            when = (row.get("last_updated") if attributes else None) or row["last_changed"]
+            at = datetime.fromisoformat(when).astimezone(tz)
             mark = "[dim](at start)[/dim] " if i == 0 else ""
             console.print(f"  {at:%Y-%m-%d %H:%M:%S}  {mark}{escape(str(row.get('state')))}")
             if attributes and row.get("attributes"):
