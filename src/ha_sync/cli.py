@@ -1,16 +1,20 @@
 """CLI interface for ha-sync."""
 
 import asyncio
+import re
 import shutil
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo
 
 import logfire
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from ha_sync import __version__
@@ -2802,6 +2806,73 @@ async def _template(config: SyncConfig, template_str: str) -> None:
         else:
             console.print(f"[red]Template error:[/red] {result}")
             raise typer.Exit(1)
+
+
+_UNITS = {"m": 60, "h": 3600, "d": 86400}
+
+
+def _parse_when(value: str, now: datetime, tz: ZoneInfo) -> datetime:
+    """`30m`, `6h` or `7d` before now, or an ISO time (in HA's time zone if it has none)."""
+    if match := re.fullmatch(r"(\d+)([mhd])", value.strip()):
+        return now - timedelta(seconds=int(match[1]) * _UNITS[match[2]])
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        raise typer.BadParameter(f"{value!r}: use 30m, 6h, 7d or an ISO time") from None
+    return when if when.tzinfo else when.replace(tzinfo=tz)
+
+
+@app.command()
+def history(
+    entities: Annotated[list[str], typer.Argument(help="Entity IDs")],
+    since: Annotated[
+        str, typer.Option("--since", "-s", help="Start: 30m, 6h, 7d ago, or an ISO time")
+    ] = "24h",
+    until: Annotated[
+        str | None, typer.Option("--until", "-u", help="End, same forms (default: now)")
+    ] = None,
+    attributes: Annotated[
+        bool, typer.Option("--attributes", "-a", help="Also show each change's attributes")
+    ] = False,
+) -> None:
+    """Show the state changes of entities over a period (read-only).
+
+    Times are in Home Assistant's time zone. The first line per entity is its
+    state when the period starts.
+    """
+    with logfire.span("ha-sync history", entities=entities):
+        config = get_config()
+        if not config.url or not config.token:
+            console.print("[red]Missing HA_URL or HA_TOKEN.[/red] Set them in .env file.")
+            raise typer.Exit(1)
+
+        asyncio.run(_history(config, entities, since, until, attributes))
+
+
+async def _history(
+    config: SyncConfig, entities: list[str], since: str, until: str | None, attributes: bool
+) -> None:
+    """Print each entity's state changes."""
+    async with HAClient(config.url, config.token) as client:
+        tz = ZoneInfo((await client.get_config()).get("time_zone") or "UTC")
+        now = datetime.now(UTC)
+        start = _parse_when(since, now, tz)
+        end = _parse_when(until, now, tz) if until else now
+        if start >= end:
+            raise typer.BadParameter("--since must be before --until")
+        found = await client.get_history(entities, start, end, attributes)
+
+    for entity_id, rows in found.items():
+        console.print(f"[bold]{escape(entity_id)}[/bold]")
+        if not rows:
+            console.print("  [dim]no history in this period[/dim]")
+            continue
+        for i, row in enumerate(rows):
+            at = datetime.fromisoformat(row["last_changed"]).astimezone(tz)
+            mark = "[dim](at start)[/dim] " if i == 0 else ""
+            console.print(f"  {at:%Y-%m-%d %H:%M:%S}  {mark}{escape(str(row.get('state')))}")
+            if attributes and row.get("attributes"):
+                console.print(f"    [dim]{escape(str(row['attributes']))}[/dim]")
 
 
 @app.command()
