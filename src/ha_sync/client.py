@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import re
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime
 from typing import Any
@@ -244,6 +245,15 @@ async def read_config_entry_helpers(
     titles = {e["entry_id"]: e.get("title", "") for e in readable}
     results = await read_all(f"{domain} helper(s)", read, list(titles))
     return [{**config, "name": titles[entry_id]} for entry_id, config in results]
+
+
+class HelperIdError(Exception):
+    """HA created a helper under another id than its file asks for."""
+
+
+def _slug(name: str) -> str:
+    """The id HA derives from a helper name (close enough to tell a match)."""
+    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
 
 
 class HAClient:
@@ -673,12 +683,34 @@ class HAClient:
 
     @logfire.instrument("Create {helper_type}")
     async def _create_helper(self, helper_type: str, config: dict[str, Any]) -> dict[str, Any]:
-        """Create a helper and return the created item with its generated ID."""
-        # Strip 'id' from config - HA generates it from 'name', and including it
-        # would conflict with the WebSocket message id field
+        """Create a helper and return the created item with its ID.
+
+        HA ignores a requested id: it slugifies the helper's `name` at creation and
+        never changes the id afterwards, so a helper whose name doesn't slugify to its
+        file's `id` got another entity id than the one automations reference. When the
+        config has an id, create the helper under that id as its name, then give it its
+        real name with an update. If HA still picks another id (the id is taken, so it
+        adds a suffix), remove what was created and raise HelperIdError.
+        """
+        # 'id' can't be sent: it would clash with the WebSocket message id field.
         config_copy = {k: v for k, v in config.items() if k != "id"}
-        result = await self.send_command(f"{helper_type}/create", **config_copy)
-        return result if isinstance(result, dict) else {}
+        wanted = config.get("id")
+        name = config_copy.get("name")
+        if not wanted or not name or name == wanted or _slug(str(name)) == wanted:
+            result = await self.send_command(f"{helper_type}/create", **config_copy)
+            return result if isinstance(result, dict) else {}
+        result = await self.send_command(f"{helper_type}/create", **{**config_copy, "name": wanted})
+        created: dict[str, Any] = result if isinstance(result, dict) else {}
+        got = created.get("id")
+        if got != wanted:
+            if got:
+                await self._delete_helper(helper_type, str(got))
+            raise HelperIdError(
+                f"{helper_type}: HA created id {got!r} instead of {wanted!r} "
+                f"(is {helper_type}.{wanted} taken?); removed it again, nothing created"
+            )
+        await self._update_helper(helper_type, wanted, config_copy)
+        return {**created, **config_copy, "id": wanted}
 
     @logfire.instrument("Update {helper_type}: {helper_id}")
     async def _update_helper(
