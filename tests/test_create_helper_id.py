@@ -89,3 +89,19 @@ async def test_without_an_id_is_created_as_before(monkeypatch: pytest.MonkeyPatc
 
     assert created["id"] == "porch_light_left_on"
     assert [c for c, _ in fake.calls] == ["input_boolean/create"]
+
+
+@pytest.mark.asyncio
+async def test_taken_id_fails_when_the_name_already_matches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeHA(taken={"porch_light"})
+    client = _client(fake, monkeypatch)
+
+    with pytest.raises(HelperIdError, match="porch_light_2"):
+        await client.create_input_boolean({"id": "porch_light", "name": "Porch Light"})
+
+    assert fake.calls == [
+        ("input_boolean/create", {"name": "Porch Light"}),
+        ("input_boolean/delete", {"input_boolean_id": "porch_light_2"}),
+    ]

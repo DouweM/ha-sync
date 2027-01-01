@@ -696,10 +696,17 @@ class HAClient:
         config_copy = {k: v for k, v in config.items() if k != "id"}
         wanted = config.get("id")
         name = config_copy.get("name")
-        if not wanted or not name or name == wanted or _slug(str(name)) == wanted:
+        if not wanted or not name:
             result = await self.send_command(f"{helper_type}/create", **config_copy)
             return result if isinstance(result, dict) else {}
-        result = await self.send_command(f"{helper_type}/create", **{**config_copy, "name": wanted})
+        # A name that already slugifies to the id is created as it is; any other is
+        # created under the id and renamed after. Either way HA may still pick another
+        # id (taken, so it adds a suffix), which is checked below in both cases.
+        name_matches = name == wanted or _slug(str(name)) == wanted
+        create_name = name if name_matches else wanted
+        result = await self.send_command(
+            f"{helper_type}/create", **{**config_copy, "name": create_name}
+        )
         created: dict[str, Any] = result if isinstance(result, dict) else {}
         got = created.get("id")
         if got != wanted:
@@ -709,7 +716,8 @@ class HAClient:
                 f"{helper_type}: HA created id {got!r} instead of {wanted!r} "
                 f"(is {helper_type}.{wanted} taken?); removed it again, nothing created"
             )
-        await self._update_helper(helper_type, wanted, config_copy)
+        if not name_matches:
+            await self._update_helper(helper_type, wanted, config_copy)
         return {**created, **config_copy, "id": wanted}
 
     @logfire.instrument("Update {helper_type}: {helper_id}")
